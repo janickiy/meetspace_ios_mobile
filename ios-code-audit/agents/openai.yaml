@@ -1,0 +1,4 @@
+interface:
+  display_name: "Аудит MeetSpace для iOS"
+  short_description: "Восемь этапов аудита meetspace_ios_mobile"
+  default_prompt: "Используй $ios-code-audit для полного аудита meetspace_ios_mobile и исправь подтверждённые дефекты."
