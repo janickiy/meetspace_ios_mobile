@@ -11,6 +11,14 @@ import Testing
     #expect(!String(decoding: payload, as: UTF8.self).contains(secret))
     #expect(throws: InstallerFailure.self) { try bundle.payload("shell", [:]) }
 }
+@Test func installerPreflightRequiresReviewedBytes() throws {
+    let bundled = try resource("preflight.sh")
+    #expect(try InstallerBundle.verifiedPreflightScript(bundled) == bundled)
+    #expect(throws: InstallerFailure.response) {
+        try InstallerBundle.verifiedPreflightScript(Data())
+    }
+}
+
 @Test func installerInputRejectsShellInjectionAndReservedAdminPort() throws {
     #expect(throws: InstallerFailure.self) { try InstallerEndpoint(host: "server;curl example.com") }
     #expect(throws: InstallerFailure.self) { try InstallerEndpoint(host: "example.com", port: 0) }

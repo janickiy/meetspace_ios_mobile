@@ -104,9 +104,10 @@ struct OnboardingView: View {
                         HStack(spacing: 9) {
                             BrandMark().frame(width: 27, height: 29)
                             (Text("MeetSpace") + Text(".").foregroundColor(MSTheme.accent)).font(MSTheme.font(21, weight: .semibold))
+                                .accessibilityLabel("MeetSpace")
                             Spacer()
                             if model.onboarding == .welcome {
-                                Text("iOS").font(MSTheme.font(8, weight: .semibold)).tracking(1.9).foregroundStyle(MSTheme.muted)
+                                Text("iOS").font(MSTheme.font(12, weight: .semibold, relativeTo: .caption)).tracking(1.9).foregroundStyle(MSTheme.muted)
                             } else {
                                 MSLiquidAction(.close, action: closeForm)
                                     .accessibilityLabel(tr("На главную"))
@@ -157,8 +158,8 @@ struct OnboardingView: View {
 
     /// Закрывает добавление аккаунта или возвращает пользователя на экран приветствия.
     private func closeForm() {
-        if model.identity.addingAccount { model.identity.addingAccount = false }
-        else { model.show(.welcome) }
+        model.identity.addingAccount = false
+        model.show(.welcome)
     }
 }
 
@@ -203,10 +204,10 @@ private struct WelcomeView: View {
             }.frame(maxWidth: .infinity).padding(.top, 23).padding(.bottom, 6)
             Button { model.enterDemo() } label: {
                 HStack(spacing: 7) { Text(tr("Посмотреть интерфейс")); Image(systemName: "arrow.right") }
-                    .font(MSTheme.font(11)).frame(maxWidth: .infinity, minHeight: 44)
+                    .font(MSTheme.font(13, relativeTo: .footnote)).frame(maxWidth: .infinity, minHeight: 44)
             }.contentShape(Rectangle()).accessibilityIdentifier("openDemo")
             Button(tr("Войти как гость")) { guestForm = true }
-                .font(MSTheme.font(11)).frame(maxWidth: .infinity, minHeight: 44).accessibilityIdentifier("guestConference")
+                .font(MSTheme.font(13, relativeTo: .footnote)).frame(maxWidth: .infinity, minHeight: 44).accessibilityIdentifier("guestConference")
                 .workspaceFormPresentation(isPresented: $guestForm) { GuestConferenceForm(app: model, completed: { guestForm = false }) }
         }
     }
@@ -244,7 +245,7 @@ private struct WelcomeView: View {
     private func feature(_ icon: String, _ title: String) -> some View {
         HStack(spacing: 5) {
             Image(systemName: icon).font(.system(size: 13)).foregroundStyle(MSTheme.muted)
-            Text(tr(title)).font(MSTheme.font(10, relativeTo: .caption)).foregroundStyle(MSTheme.muted)
+            Text(tr(title)).font(MSTheme.font(12, relativeTo: .caption)).foregroundStyle(MSTheme.muted)
         }.accessibilityElement(children: .combine)
     }
 }
@@ -269,6 +270,7 @@ struct OnboardingAside: View {
             HStack(spacing: 9) {
                 BrandMark().frame(width: 32, height: 34)
                 (Text("MeetSpace") + Text(".").foregroundColor(MSTheme.accent)).font(MSTheme.font(24, weight: .semibold))
+                    .accessibilityLabel("MeetSpace")
             }
             Spacer(minLength: 25)
             Text(install ? tr("ВАШ СЕРВЕР. ВАШИ ПРАВИЛА.") : tr("БЛИЖЕ К КОМАНДЕ.")).font(MSTheme.font(10, weight: .semibold)).tracking(1.8).foregroundStyle(MSTheme.muted)
@@ -310,7 +312,7 @@ private struct WelcomeArtwork: View {
                         Text(tr("Хорошие идеи")).font(.custom("Inter-Regular", size: 10))
                         Text(tr("начинаются здесь.")).font(.custom("Inter-SemiBold", size: 10))
                     }
-                    Text("09:41").font(.custom("Inter-Regular", size: 7)).foregroundStyle(MSTheme.muted).padding(.top, 18)
+                    Text("09:41").font(MSTheme.font(10, relativeTo: .caption)).foregroundStyle(MSTheme.ink).padding(.top, 18)
                 }.padding(13).background(MSTheme.surface, in: RoundedRectangle(cornerRadius: 12))
                     .overlay(RoundedRectangle(cornerRadius: 12).stroke(MSTheme.line))
                     .rotationEffect(.degrees(4)).position(x: 275, y: 232)
@@ -318,7 +320,7 @@ private struct WelcomeArtwork: View {
                     .frame(width: 44, height: 44).background(MSTheme.success.opacity(0.09), in: RoundedRectangle(cornerRadius: 15))
                     .overlay(RoundedRectangle(cornerRadius: 15).stroke(MSTheme.surface, lineWidth: 4))
                     .rotationEffect(.degrees(-12)).position(x: 65, y: 190)
-                Text("✦").font(.system(size: 35)).foregroundStyle(Color(red: 0.70, green: 0.66, blue: 0.85)).position(x: 357, y: 48)
+                Image(systemName: "sparkle").font(.system(size: 28)).foregroundStyle(MSTheme.accent).position(x: 357, y: 48)
             }.frame(width: 420, height: 285).scaleEffect(scale)
                 .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
         }.clipped().accessibilityElement(children: .ignore)
@@ -340,7 +342,7 @@ private struct WelcomeArtwork: View {
             .overlay(alignment: .topLeading) {
                 HStack(spacing: 5) {
                     Circle().fill(MSTheme.success).frame(width: 5, height: 5)
-                    Text(tr("Встреча команды")).font(.custom("Inter-Regular", size: 8)).foregroundStyle(MSTheme.muted)
+                    Text(tr("Встреча команды")).font(MSTheme.font(10, relativeTo: .caption)).foregroundStyle(MSTheme.ink)
                 }.padding(7).background(MSTheme.surface, in: RoundedRectangle(cornerRadius: 6)).offset(x: 12, y: -12)
             }
     }
@@ -395,10 +397,10 @@ private struct ConnectView: View {
                     .foregroundStyle(MSTheme.danger).font(MSTheme.font(12)).accessibilityIdentifier("serverError")
             }
             if model.probeState == .content {
-                Label(tr("Сервер ответил. Можно перейти ко входу."), systemImage: "checkmark.shield")
+                Label(tr(model.formAfterConnection == .register ? "Соединение установлено" : "Сервер ответил. Можно перейти ко входу."), systemImage: "checkmark.shield")
                     .foregroundStyle(MSTheme.success).accessibilityIdentifier("serverVerified")
                 Text(tr("Проверка версии не подтверждает доступность всех функций.")).font(MSTheme.font(11)).foregroundStyle(MSTheme.muted)
-                Button(tr("Перейти ко входу")) {
+                Button(tr(model.formAfterConnection == .register ? "Продолжить" : "Перейти ко входу")) {
                     editingAddress = false
                     Task { await model.continueToLogin() }
                 }.buttonStyle(MSButtonStyle()).id(Self.continueID)

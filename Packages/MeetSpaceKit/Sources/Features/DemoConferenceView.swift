@@ -79,7 +79,7 @@ struct DemoConferenceView: View {
             ConferenceRoomAttendee(id: "anna", name: "Анна Кузнецова", initials: "АК", tone: .amber),
             ConferenceRoomAttendee(id: "maria", name: "Мария Полякова", initials: "МП", tone: .mint),
             ConferenceRoomAttendee(id: "maxim", name: "Максим Петров", initials: "МП", tone: .violet),
-            ConferenceRoomAttendee(id: "own", name: tr("Вы"), initials: callInitials(displayName), tone: .blue, own: true, microphone: microphone)
+            ConferenceRoomAttendee(id: "own", name: tr("Вы"), initials: nameInitials(displayName), tone: .blue, own: true, microphone: microphone)
         ]
     }
 
@@ -255,25 +255,16 @@ struct DemoConferenceView: View {
     }
 
     private var conversation: some View {
-        VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ConferenceRoomDate(date: Date())
-                        ForEach(chat) { message in
-                            ConferenceRoomMessageBubble(own: message.own, time: message.time) {
-                                if !message.own {
-                                    Text(message.author).font(MSTheme.font(11, weight: .semibold))
-                                        .foregroundStyle(ConferenceRoomPanelColors.accent)
-                                }
-                                Text(message.text).font(MSTheme.font(12))
-                            }.id(message.id)
-                        }
-                    }.padding(12)
-                }.background(ConferenceRoomPanelColors.feed)
-                    .onChange(of: chat.last?.id) { _, id in if let id { proxy.scrollTo(id, anchor: .bottom) } }
+        ConferenceRoomChat(date: Date(), lastID: chat.last?.id, contentPadding: 12, draft: $draft, send: send) {
+            ForEach(chat) { message in
+                ConferenceRoomMessageBubble(own: message.own, time: message.time) {
+                    if !message.own {
+                        Text(message.author).font(MSTheme.font(11, weight: .semibold))
+                            .foregroundStyle(ConferenceRoomPanelColors.accent)
+                    }
+                    Text(message.text).font(MSTheme.font(12))
+                }.id(message.id)
             }
-            ConferenceRoomComposer(draft: $draft, send: send)
         }
     }
 

@@ -3,6 +3,23 @@ import MeetSpaceCore
 import MeetSpaceMedia
 import MeetSpaceDesignSystem
 
+/// Наблюдает за видеодорожками отдельно от частых изменений уровня речи на плитке.
+private struct LiveParticipantCamera: View {
+    let session: ConferenceSession
+    let ownerID: UUID
+    let own: Bool
+    let focused: Bool
+
+    var body: some View {
+        if let media = session.media,
+           let track = session.videoTracks.first(where: {
+               !session.isScreenTrack($0) && (own ? $0.isLocal : session.participantID(for: $0) == ownerID)
+           }) {
+            media.videoView(trackID: track.id, mirrored: own && session.frontCamera, fit: focused)
+        }
+    }
+}
+
 struct LiveConferenceView: View {
     let app: AppModel
     @Bindable var session: ConferenceSession
@@ -35,7 +52,9 @@ struct LiveConferenceView: View {
                 } video: { wide in
                     ConferenceRoomStage(roster: roster, showSelf: session.videoPreferences.selfVideo, ownCamera: session.camera,
                                         wide: wide, remoteScreen: !screenTracks.isEmpty) { attendee, focused in
-                        participantVisual(attendee, focused: focused)
+                        if let ownerID = attendee.cameraOwnerID {
+                            LiveParticipantCamera(session: session, ownerID: ownerID, own: attendee.own, focused: focused)
+                        }
                     } screenShare: {
                         remoteScreenViews
                     }.overlay(alignment: .topTrailing) {
@@ -45,7 +64,7 @@ struct LiveConferenceView: View {
                         }
                     }
                 } panel: {
-                    ConferenceRoomPanel(selected: sidePanel ?? .chat, participantCount: roster.count, select: { showPanel($0) }, close: closePanel) {
+                    ConferenceRoomPanel(selected: sidePanel ?? .chat, participantCount: activeParticipants.count, select: { showPanel($0) }, close: closePanel) {
                         if sidePanel == .participants { participantsPanel } else { chatPanel }
                     }.environment(\.colorScheme, workspaceTheme)
                 }
@@ -159,37 +178,27 @@ struct LiveConferenceView: View {
         session.chatVisible = false
     }
 
-    private var roster: [ConferenceRoomAttendee] {
+    private var activeParticipants: [ConferenceParticipant] {
         var current = session.participants.filter(\.canParticipate)
         if !current.contains(where: { $0.id == session.participant.id }) { current.append(session.participant) }
+        return current
+    }
+
+    private var roster: [ConferenceRoomAttendee] {
         let tones: [ConferenceRoomAttendee.Tone] = [.amber, .mint, .violet]
-        return current.enumerated().map { index, person in
+        return activeParticipants.enumerated().map { index, person in
             let own = person.id == session.participant.id
             let microphone = own ? session.microphone && !session.microphoneBlocked : person.microphoneEnabled && !person.microphoneBlocked
+            let camera = own ? session.camera : person.cameraEnabled
             return ConferenceRoomAttendee(id: person.id.uuidString.lowercased(), name: own ? tr("Вы") : person.displayName,
-                                          initials: callInitials(person.displayName), tone: own ? .blue : tones[index % tones.count],
+                                          initials: nameInitials(person.displayName), tone: own ? .blue : tones[index % tones.count],
                                           own: own, microphone: microphone,
-                                          speechLevel: session.microphoneLevels[person.id] ?? 0)
+                                          speechLevel: session.microphoneLevels[person.id] ?? 0, cameraOwnerID: camera ? person.id : nil)
         }
     }
 
     private var screenTracks: [ConferenceVideoTrack] {
         session.videoTracks.filter { session.isScreenTrack($0) && !$0.isLocal }
-    }
-
-    /// Выбирает видеодорожку камеры участника и отображает её с учётом зеркалирования.
-    /// - Parameters:
-    ///   - attendee: Участник, чья камера отображается.
-    ///   - focused: Вписать ли видео целиком для основного плана.
-    @ViewBuilder private func participantVisual(_ attendee: ConferenceRoomAttendee, focused: Bool) -> some View {
-        if let media = session.media,
-           let participant = (session.participants + [session.participant]).first(where: { $0.id.uuidString.lowercased() == attendee.id }),
-           attendee.own ? session.camera : participant.cameraEnabled,
-           let track = session.videoTracks.first(where: {
-               !session.isScreenTrack($0) && (attendee.own ? $0.isLocal : session.participantID(for: $0) == participant.id)
-           }) {
-            media.videoView(trackID: track.id, mirrored: attendee.own && session.frontCamera, fit: focused)
-        }
     }
 
     private var remoteScreenViews: some View {
@@ -323,27 +332,19 @@ struct LiveConferenceView: View {
         }
     }
     private var chatPanel: some View {
-        VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ConferenceRoomDate(date: session.messages.first?.createdAt)
-                        ForEach(session.messages) { message in
-                            let own = message.senderId == session.participant.userId || message.senderId == session.participant.id
-                            ConferenceRoomMessageBubble(own: own, time: message.createdAt.formatted(date: .omitted, time: .shortened)) {
-                                Text(message.senderName).font(MSTheme.font(11, weight: .semibold)).foregroundStyle(ConferenceRoomPanelColors.accent)
-                                    .accessibilityIdentifier("conferenceMessageSender.\(message.id.uuidString.lowercased())")
-                                Text(message.isDeleted ? tr("Сообщение удалено") : message.text).font(MSTheme.font(12))
-                                ForEach(message.attachments) { attachment in
-                                    Label(attachment.filename, systemImage: "doc").font(MSTheme.font(12))
-                                }
-                            }.id(message.id)
-                        }
-                    }.padding(14)
-                }.background(ConferenceRoomPanelColors.feed).onChange(of: session.messages.last?.id) { _, id in if let id { proxy.scrollTo(id, anchor: .bottom) } }
-            }
-            ConferenceRoomComposer(draft: $session.chatText, disabled: session.busy || session.phase != .connected) {
-                Task { await session.sendMessage() }
+        ConferenceRoomChat(date: session.messages.first?.createdAt, lastID: session.messages.last?.id,
+                           contentPadding: 14, draft: $session.chatText, disabled: session.busy || session.phase != .connected,
+                           send: { Task { await session.sendMessage() } }) {
+            ForEach(session.messages) { message in
+                let own = message.senderId == session.participant.userId || message.senderId == session.participant.id
+                ConferenceRoomMessageBubble(own: own, time: message.createdAt.formatted(date: .omitted, time: .shortened)) {
+                    Text(message.senderName).font(MSTheme.font(11, weight: .semibold)).foregroundStyle(ConferenceRoomPanelColors.accent)
+                        .accessibilityIdentifier("conferenceMessageSender.\(message.id.uuidString.lowercased())")
+                    Text(message.isDeleted ? tr("Сообщение удалено") : message.text).font(MSTheme.font(12))
+                    ForEach(message.attachments) { attachment in
+                        Label(attachment.filename, systemImage: "doc").font(MSTheme.font(12))
+                    }
+                }.id(message.id)
             }
         }.background(ConferenceRoomPanelColors.card)
     }
@@ -353,7 +354,7 @@ struct LiveConferenceView: View {
                 ForEach(session.participants) { participant in
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
-                            ConferenceRoomPersonLabel(name: participant.displayName, initials: callInitials(participant.displayName),
+                            ConferenceRoomPersonLabel(name: participant.displayName, initials: nameInitials(participant.displayName),
                                                       subtitle: participantSubtitle(participant), own: participant.id == session.participant.id)
                             if session.participant.canModerate(participant, action: "kick") {
                                 moderationMenu(for: participant)

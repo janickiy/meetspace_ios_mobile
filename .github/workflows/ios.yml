@@ -96,6 +96,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Device inventory
         run: |
+          python3 -m unittest discover -s scripts -p 'test_*simulator*.py' -v
           xcodebuild -version
           xcrun simctl list devices available
       - name: App, Keychain and UI tests

@@ -64,7 +64,7 @@ public actor InstallerRepository {
     ///   - key: Публичный ключ SSH-сервера, которому доверяет пользователь.
     ///   - domain: Доменное имя развёртываемого сервера MeetSpace.
     public func preflight(_ endpoint: InstallerEndpoint, credentials: InstallerCredentials, key: InstallerHostKey, domain: String) async throws -> [String:String] {
-        let script = try resource("preflight.sh")
+        let script = try InstallerBundle.verifiedPreflightScript(resource("preflight.sh"))
         let args = try canonical(["domain":domain,"host":endpoint.host])
         let input = Data("import base64,json,subprocess\na=json.loads(base64.b64decode('\(args.base64EncodedString())'))\nr=subprocess.run(['sh','-s','--',a['domain'],a['host']],input=base64.b64decode('\(script.base64EncodedString())'),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=90)\n__import__('sys').stdout.write(r.stdout.decode())\n".utf8)
         let output = try await execute(endpoint, credentials: credentials, key: key, input: input)

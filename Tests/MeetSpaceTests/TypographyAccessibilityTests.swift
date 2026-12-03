@@ -8,8 +8,10 @@ import MeetSpaceDesignSystem
     func testBundledFontsScaleInActualUIKitHostingAtAllDynamicTypeSizes() throws {
         let bodySizes: [CGFloat] = [9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
             22, 23, 24, 25, 26, 27, 28, 32, 34, 37, 46]
+        // Включаем дробные кегли инициалов и стили подписей и заголовков из аудита экранов.
         let samples: [(CGFloat, Font.TextStyle)] = bodySizes.map { ($0, .body) } +
-            [(9, .caption), (10, .caption), (11, .caption), (19, .title2), (20, .title2), (23, .title2),
+            [(10.44, .body), (13.44, .body), (9, .caption), (10, .caption), (11, .caption), (12, .caption),
+             (13, .footnote), (19, .title2), (20, .title2), (22, .title2), (23, .title2), (27, .title2),
              (24, .title), (25, .title), (27, .title), (28, .title), (32, .largeTitle),
              (34, .largeTitle), (46, .largeTitle)]
         let categories: [DynamicTypeSize] = [.xSmall, .small, .medium, .large, .xLarge, .xxLarge,

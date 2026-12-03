@@ -10,6 +10,7 @@ final class BroadcastHostChannel: @unchecked Sendable {
     private let queue = DispatchQueue(label: "meetspace.broadcast.host", qos: .userInitiated)
     private let lock = NSLock()
     private var listener: BroadcastSocket?
+    private var handshaking: BroadcastSocket?
     private var client: BroadcastSocket?
     private var cancelled = false
     private var completed = false
@@ -53,11 +54,12 @@ final class BroadcastHostChannel: @unchecked Sendable {
     }
     /// Прерывает ожидание соединения и текущие операции чтения и записи.
     func shutdown() {
-        let sockets = lock.withLock { () -> (BroadcastSocket?, BroadcastSocket?) in
-            cancelled = true; return (listener, client)
+        let sockets = lock.withLock {
+            cancelled = true
+            return [listener, handshaking, client]
         }
         // Shutdown is immediate and wakes blocked workers; no UI-thread wait for a receiver.
-        sockets.0?.shutdown(); sockets.1?.shutdown()
+        for socket in sockets { socket?.shutdown() }
     }
     private var isCancelled: Bool { lock.withLock { cancelled } }
 
@@ -114,6 +116,12 @@ final class BroadcastHostChannel: @unchecked Sendable {
                 let fd = accept(server.fd, nil, nil)
                 if fd < 0, [EAGAIN, EINTR, EWOULDBLOCK].contains(errno) { continue }
                 let connection = try BroadcastSocket(fd: fd)
+                // Stop must interrupt the first read, before the channel may send heartbeats.
+                try lock.withLock {
+                    guard !cancelled else { throw CancellationError() }
+                    handshaking = connection
+                }
+                defer { lock.withLock { handshaking = nil } }
                 do {
                     let (kind, bytes) = try connection.readPacket(timeout: 2)
                     guard kind == .hello, let hello = try? JSONDecoder().decode(BroadcastWire.Hello.self, from: bytes),

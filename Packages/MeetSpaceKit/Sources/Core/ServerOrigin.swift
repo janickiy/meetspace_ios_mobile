@@ -45,3 +45,14 @@ public struct ServerOrigin: Hashable, Codable, Sendable {
 
     public var displayName: String { url.host() ?? url.absoluteString }
 }
+
+package enum SecureEndpointScheme: String {
+    case https, wss
+
+    /// Проверяет, что URL подходит для сетевого запроса с выбранной схемой.
+    /// - Parameter url: Адрес запроса. Узел обязателен, встроенные учётные данные и фрагмент запрещены.
+    package func allows(_ url: URL) -> Bool {
+        url.scheme == rawValue && url.host?.isEmpty == false &&
+            url.user == nil && url.password == nil && url.fragment == nil
+    }
+}

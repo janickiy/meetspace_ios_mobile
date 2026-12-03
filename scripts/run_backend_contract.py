@@ -26,13 +26,12 @@ def main():
     if commit != BACKEND_COMMIT:
         raise SystemExit("Use the pinned backend commit recorded in AUTH_CHATS_FILES_REPORT.md")
     subprocess.run(["git", "-C", str(backend), "diff", "--exit-code", "--quiet", "HEAD"], check=True)
-    output = args.output or Path(tempfile.mkdtemp(prefix="meetspace-ios-contract-"))
+    output = args.output.resolve() if args.output else Path(tempfile.mkdtemp(prefix="meetspace-ios-contract-"))
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):
         raise SystemExit("Output directory must be empty")
     output.chmod(0o700)
-    names, ports, images = [], {}, {}
-    api_name = None
+    containers, ports, images = [], {}, {}
     nonce, password = secrets.token_hex(6), secrets.token_urlsafe(32)
     network = f"meetspace-ios-contract-{nonce}"
     network_created = False
@@ -42,7 +41,7 @@ def main():
 
     def container(service, image, port, environment, command=(), mounts=()):
         name = f"meetspace-ios-contract-{nonce}-{service}"
-        command_line = ["docker", "run", "-d", "--name", name, "--network", network, "--label", f"meetspace.ios.contract={nonce}",
+        command_line = ["docker", "create", "--name", name, "--network", network, "--label", f"meetspace.ios.contract={nonce}",
                         "-p", f"127.0.0.1::{port}"]
         for mount in mounts:
             command_line += ["-v", mount]
@@ -51,9 +50,10 @@ def main():
         for key, value in environment.items():
             child_environment[key] = value
             command_line += ["-e", key]
-        run(command_line + [image] + list(command), env=child_environment, stdout=subprocess.DEVNULL)
-        names.append(name)
-        mapping = subprocess.check_output(["docker", "port", name, f"{port}/tcp"], text=True).strip()
+        container_id = subprocess.check_output(command_line + [image] + list(command), env=child_environment, text=True).strip()
+        containers.append((service, container_id))
+        run(["docker", "start", container_id], stdout=subprocess.DEVNULL)
+        mapping = subprocess.check_output(["docker", "port", container_id, f"{port}/tcp"], text=True).strip()
         ports[service] = int(mapping.rsplit(":", 1)[1])
         images[service] = subprocess.check_output(["docker", "image", "inspect", image, "--format", "{{.Id}}"], text=True).strip()
         return name
@@ -114,7 +114,7 @@ def main():
         # The unmodified API listens on all interfaces INSIDE its isolated container.
         # Docker exposes its random host port on loopback only.
         api_name = container("api", "alpine:3.22", 8080, environment, ["/meetspace-api"],
-                             [str((output / "meetspace-api").resolve()) + ":/meetspace-api:ro",
+                             [str(output / "meetspace-api") + ":/meetspace-api:ro",
                               str(backend / "database/migrations") + ":/database/migrations:ro"])
         for _ in range(60):
             if subprocess.check_output(["docker", "inspect", api_name, "--format", "{{.State.Running}}"], text=True).strip() != "true":
@@ -146,15 +146,11 @@ def main():
         print(("PASS" if result.returncode == 0 else "FAIL") + ": real backend contract; logs in " + str(output))
         return result.returncode
     finally:
-        if api_name is not None:
-            with (output / "api-private.log").open("w") as log:
-                subprocess.run(["docker", "logs", api_name], stdout=log, stderr=subprocess.STDOUT)
-        for name in names:
-            with (output / (name.rsplit("-", 1)[-1] + "-private.log")).open("w") as log:
-                subprocess.run(["docker", "logs", name], stdout=log, stderr=subprocess.STDOUT)
-        for name in reversed(names):
-            # Every name was created in this invocation. No compose volumes, checkout data or user services are touched.
-            subprocess.run(["docker", "rm", "-f", "-v", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for service, container_id in containers:
+            with (output / (service + "-private.log")).open("w") as log:
+                subprocess.run(["docker", "logs", container_id], stdout=log, stderr=subprocess.STDOUT)
+        for _, container_id in reversed(containers):
+            subprocess.run(["docker", "rm", "-f", "-v", container_id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if network_created:
             subprocess.run(["docker", "network", "rm", network], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for file in output.iterdir():

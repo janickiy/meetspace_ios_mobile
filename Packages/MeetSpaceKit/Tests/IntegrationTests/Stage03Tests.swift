@@ -117,6 +117,56 @@ private struct QuietSockets: RealtimeSocketFactory {
     #expect(await secrets.read(account.key) != nil)
 }
 
+private actor RefreshGate {
+    private var released = false
+    private var blocked: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if !released { await withCheckedContinuation { blocked.append($0) } }
+    }
+
+    func release() {
+        released = true
+        for waiter in blocked { waiter.resume() }
+        blocked.removeAll()
+    }
+}
+
+@Test func concurrentRefreshRejectionExpiresEveryWaiter() async throws {
+    for status in [401, 403] {
+        let gate = RefreshGate()
+        let transport = RoutedTransport { request, _ in
+            if request.url?.path.hasSuffix("/refresh") == true {
+                await gate.wait()
+                return NetworkResponse(status: status)
+            }
+            return NetworkResponse(status: 401)
+        }
+        let client = AuthenticatedClient(account: try Fixture.account(), credentials: Fixture.credentials(),
+                                         secureStore: TestSecrets(), transport: transport)
+        let requests = (0..<12).map { _ in Task {
+            do { _ = try await client.currentUser(); return false }
+            catch ClientError.sessionExpired { return true }
+            catch { return false }
+        } }
+        for _ in 0..<250 {
+            if await transport.requests.count == 13 { break }
+            try await Task.sleep(for: .milliseconds(4))
+        }
+        await gate.release()
+        var expiredCount = 0
+        for request in requests where await request.value { expiredCount += 1 }
+        #expect(expiredCount == 12)
+        #expect(await transport.requests.filter { $0.url?.path.hasSuffix("/refresh") == true }.count == 1)
+        await #expect(throws: ClientError.sessionExpired) { try await client.currentUser() }
+        #expect(await transport.requests.count == 13)
+        _ = try await client.close()
+        var expirations = 0
+        for await _ in client.events { expirations += 1 }
+        #expect(expirations == 1)
+    }
+}
+
 @Test func repeated401ExpiresWithoutInfiniteRefresh() async throws {
     let transport = RoutedTransport { request, _ in
         request.url?.path.hasSuffix("/refresh") == true ? try Fixture.login() : NetworkResponse(status: 401)
@@ -147,6 +197,12 @@ private struct QuietSockets: RealtimeSocketFactory {
 private actor DelayedSecrets: SecureStore {
     var data: Data?
     var writing = false
+    var writes = 0
+    var callerCancelled = false
+    var closeReturned = false
+    private var released = false
+    func recordCancellation() { callerCancelled = true }
+    func recordClose() { closeReturned = true }
     private var gate: CheckedContinuation<Void, Never>?
     /// Возвращает текущее содержимое тестовой записи учётных данных.
     /// - Parameter key: Ключ запрошенных данных.
@@ -157,14 +213,94 @@ private actor DelayedSecrets: SecureStore {
     ///   - key: Ключ записи.
     func write(_ value: Data, for key: CredentialKey) async {
         writing = true
-        await withCheckedContinuation { gate = $0 }
+        writes += 1
+        if !released { await withCheckedContinuation { gate = $0 } }
         data = value
     }
     /// Разрешает отложенной записи учётных данных завершиться.
-    func release() { gate?.resume(); gate = nil }
+    func release() { released = true; gate?.resume(); gate = nil }
     /// Очищает тестовую запись с учётными данными.
     /// - Parameter key: Ключ удаляемых данных.
     func delete(_ key: CredentialKey) { data = nil }
+}
+
+@Test(arguments: [false, true]) func cancelledRefreshWaiterReleasesBeforeWriteCompletes(otherCaller: Bool) async throws {
+    let secrets = DelayedSecrets(), account = try Fixture.account()
+    let transport = RoutedTransport { request, _ in
+        if request.url?.path.hasSuffix("/refresh") == true { return try Fixture.login() }
+        return try Fixture.response(["user": Fixture.user()])
+    }
+    let client = AuthenticatedClient(account: account, credentials: Fixture.credentials(expired: true),
+                                     secureStore: secrets, transport: transport)
+    let cancelled = Task {
+        do { _ = try await client.currentUser() }
+        catch is CancellationError { await secrets.recordCancellation() }
+    }
+    for _ in 0..<250 {
+        if await secrets.writing { break }
+        try await Task.sleep(for: .milliseconds(4))
+    }
+    #expect(await secrets.writing)
+    let remaining = otherCaller ? Task { try await client.currentUser() } : nil
+    cancelled.cancel()
+    for _ in 0..<250 {
+        if await secrets.callerCancelled { break }
+        try await Task.sleep(for: .milliseconds(4))
+    }
+    let releasedBeforeWrite = await secrets.callerCancelled
+    await secrets.release()
+    try await cancelled.value
+    #expect(releasedBeforeWrite)
+    let user = try await (remaining ?? Task { try await client.currentUser() }).value
+    #expect(user.id == account.user.id)
+    #expect(await secrets.writes == 1)
+    #expect(await transport.requests.count == 2)
+    _ = try await client.close()
+}
+
+@Test func switchDrainsRefreshAfterInitiatorCancellation() async throws {
+    let secrets = DelayedSecrets(), account = try Fixture.account()
+    let client = AuthenticatedClient(account: account, credentials: Fixture.credentials(expired: true),
+        secureStore: secrets, transport: RoutedTransport { _, _ in try Fixture.login() })
+    let initiating = Task { try await client.refresh() }
+    for _ in 0..<250 {
+        if await secrets.writing { break }
+        try await Task.sleep(for: .milliseconds(4))
+    }
+    #expect(await secrets.writing)
+    initiating.cancel()
+    let waiting = Task {
+        do { try await client.refresh() }
+        catch is CancellationError { await secrets.recordCancellation() }
+    }
+    let closing = Task {
+        _ = try await client.close(logout: false)
+        await secrets.recordClose()
+    }
+    for _ in 0..<250 {
+        if await secrets.callerCancelled { break }
+        try await Task.sleep(for: .milliseconds(4))
+    }
+    let waiterReleased = await secrets.callerCancelled
+    // A second close waits for the same write without changing the first caller's logout decision.
+    let repeated = Task {
+        let revoked = try await client.close(logout: true)
+        #expect(!revoked)
+        await secrets.recordClose()
+    }
+    for _ in 0..<25 {
+        if await secrets.closeReturned { break }
+        try await Task.sleep(for: .milliseconds(4))
+    }
+    let closeReturned = await secrets.closeReturned
+    await secrets.release()
+    await #expect(throws: CancellationError.self) { try await initiating.value }
+    try await waiting.value
+    try await closing.value
+    try await repeated.value
+    #expect(waiterReleased && !closeReturned)
+    #expect(await secrets.read(account.key) != nil)
+    #expect(await secrets.writes == 1)
 }
 
 @Test func logoutDrainsRefreshWriteBeforeKeychainDeletion() async throws {
@@ -221,6 +357,37 @@ private actor DelayedSecrets: SecureStore {
     #expect(timeline.messages.count == 1 && timeline.messages[0].isDeleted)
     #expect(timeline.messages[0].attachments.isEmpty)
     #expect(throws: (any Error).self) { try Fixture.message(sequence: "9223372036854775808") }
+}
+
+@Test func messageTimelineReusesOrderedHistoryBetweenPagesAndLiveUpdates() throws {
+    let chat = Fixture.conversationID
+    let head = try Fixture.message(id: UUID(), sequence: "100")
+    let next = try Fixture.message(id: UUID(), sequence: "101")
+    let first = try Fixture.message(id: UUID(), sequence: "1")
+    let tied = try Fixture.message(id: UUID(), sequence: "1")
+    let other = try Fixture.message(id: UUID(), sequence: "2", conversation: UUID())
+    var timeline = MessageTimeline()
+    timeline.merge([head], conversation: chat)
+    timeline.merge([next], conversation: chat)
+    let visible = timeline.messages
+    // SwiftUI запрашивает закреплённые сообщения, первую и последнюю строки и весь массив.
+    let sameStorage = visible.withUnsafeBufferPointer { previous in
+        timeline.messages.withUnsafeBufferPointer { $0.baseAddress == previous.baseAddress }
+    }
+    #expect(sameStorage)
+    timeline.merge([head, tied, first, other, first], conversation: chat)
+    let early = [first.id, tied.id].sorted { $0.uuidString < $1.uuidString }
+    #expect(timeline.messages.map(\.id) == early + [head.id, next.id])
+    #expect(visible == [head, next])
+
+    let moved = try Fixture.message(id: next.id, version: 2, sequence: "40")
+    let removed = try Fixture.message(id: head.id, version: 3, sequence: "100", deleted: true)
+    timeline.merge([moved, removed, next, head], conversation: chat)
+    #expect(timeline.messages.map(\.id) == early + [next.id, head.id])
+    #expect(timeline.messages.last == removed)
+    timeline.remove(Set(early))
+    timeline.merge([head, next], conversation: chat)
+    #expect(timeline.messages == [moved, removed])
 }
 
 @Test func serverCharacterAndFileLimitsAreEnforced() throws {

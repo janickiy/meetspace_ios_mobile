@@ -3,9 +3,16 @@
 import argparse
 import json
 import platform
+import re
 import subprocess
 import time
 from pathlib import Path
+
+
+def ios_runtime_version(identifier):
+    """Read the numeric OS version, excluding device qualifiers such as -iPhone19-4."""
+    match = re.fullmatch(r"com\.apple\.CoreSimulator\.SimRuntime\.iOS-(\d+(?:-\d+)*)(?:-[A-Za-z].*)?", identifier)
+    return tuple(map(int, match[1].split("-"))) if match else ()
 
 
 def export_results(result, label, test_exit_code):
@@ -73,14 +80,13 @@ def main():
     parser.add_argument("--runtime-major", type=int)
     parser.add_argument("--preferred-device")
     parser.add_argument("--label")
+    parser.add_argument("--derived-data-path", type=Path, help="Isolate build products from other Xcode runs")
     parser.add_argument("--scope", choices=["full", "audit", "compatibility", "deletion", "regression", "push-recovery", "beta", "workspace"], default="full")
     args = parser.parse_args()
     inventory = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "--json"], text=True))
     candidates = []
     for runtime, devices in inventory["devices"].items():
-        if ".iOS-" not in runtime:
-            continue
-        version = tuple(map(int, runtime.split(".iOS-")[1].split("-")))
+        version = ios_runtime_version(runtime)
         if version < (18,):
             continue
         if args.runtime_major and version[0] != args.runtime_major:
@@ -102,6 +108,7 @@ def main():
         "hostArchitecture": platform.machine(), "hostOS": platform.platform(),
         "preferredDeviceMatched": preferred, "xcode": subprocess.check_output(["xcodebuild", "-version"], text=True),
     }, indent=2) + "\n")
+    build_options = ["-derivedDataPath", str(args.derived_data_path)] if args.derived_data_path else []
     selection = []
     if args.scope == "deletion":
         selection = ["-only-testing:MeetSpaceUITests/FoundationUITests/testStage08AccountDeletionRequiresPasswordAndConfirmation"]
@@ -140,7 +147,7 @@ def main():
         subprocess.run(["xcodebuild", "-project", "MeetSpace.xcodeproj", "-scheme", "MeetSpace-Debug",
                         "-destination", f"platform=iOS Simulator,id={udid}", "-destination-timeout", "120",
                         "-resultBundlePath", str(result), "-parallel-testing-enabled", "NO",
-                        *selection, "test"], check=True)
+                        *build_options, *selection, "test"], check=True)
         test_exit_code = 0
     except subprocess.CalledProcessError as error:
         test_exit_code = error.returncode

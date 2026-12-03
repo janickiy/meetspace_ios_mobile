@@ -56,10 +56,11 @@ private enum CallFixture {
     ///   - incoming: Считать звонок входящим.
     ///   - device: Устройство инициатора.
     ///   - acceptedDevice: Устройство, принявшее звонок.
+    ///   - id: Идентификатор звонка в последовательности вызовов одного аккаунта.
     static func value(_ status: DirectCallStatus = .ringing, version: Int64 = 1, incoming: Bool = false,
-                      device: UUID = CallFixture.device, acceptedDevice: UUID = CallFixture.device) -> DirectCall {
+                      device: UUID = CallFixture.device, acceptedDevice: UUID = CallFixture.device, id: UUID = CallFixture.call) -> DirectCall {
         let start = Date().addingTimeInterval(-60), accepted = status == .accepted || status == .ended
-        return DirectCall(id: call, conversationId: conversation, conferenceId: accepted ? room : nil,
+        return DirectCall(id: id, conversationId: conversation, conferenceId: accepted ? room : nil,
             callerUserId: incoming ? peer : user, calleeUserId: incoming ? user : peer,
             callerClientId: device.uuidString.lowercased(), acceptedByClientId: accepted ? acceptedDevice.uuidString.lowercased() : nil,
             status: status, version: version, createdAt: start, expiresAt: start.addingTimeInterval(180),
@@ -140,6 +141,10 @@ private actor CallService: DirectCallsServing {
     var createReplyGate: CallGate?
     var createStatus = DirectCallStatus.ringing
     var heartbeatGate: CallGate?
+    var endGate: CallGate?
+    /// Задерживает ответ сервера на завершение звонка даже после отмены запроса.
+    /// - Parameter gate: Барьер, который тест снимает после проверки слабых ссылок.
+    func blockEnd(_ gate: CallGate) { endGate = gate }
     /// Задаёт звонок, возвращаемый тестовым сервисом.
     /// - Parameter value: Текущее состояние звонка или `nil` для его отсутствия.
     init(_ value: DirectCall? = nil) { self.value = value }
@@ -214,8 +219,12 @@ private actor CallService: DirectCallsServing {
     /// - Parameters:
     ///   - id: Идентификатор звонка.
     ///   - clientID: Идентификатор устройства клиента.
-    func end(_ id: UUID, clientID: UUID) -> DirectCall {
-        ends += 1; let call = CallFixture.value(.ended, version: 3, incoming: value?.calleeUserId == userID, device: clientID, acceptedDevice: clientID); value = call; return call
+    func end(_ id: UUID, clientID: UUID) async -> DirectCall {
+        ends += 1
+        if let endGate { await endGate.wait() }
+        let call = CallFixture.value(.ended, version: 3, incoming: value?.calleeUserId == userID, device: clientID, acceptedDevice: clientID)
+        value = call
+        return call
     }
     /// Учитывает heartbeat и возвращает тестовое состояние звонка.
     /// - Parameters:
@@ -233,7 +242,7 @@ private actor CallService: DirectCallsServing {
     let isAvailable: Bool
     var incoming: [UUID] = [], starts: [UUID] = [], completed: [(UUID, Bool)] = []
     var ended: [(UUID, SystemCallEndReason)] = [], connected: [UUID] = []
-    var invalidated = false, failStart = false
+    var invalidated = false, failStart = false, failIncoming = false
     var startRequests = 0
     var startGate: CallGate?
     var lastAnswer: SystemCallAction?
@@ -245,7 +254,8 @@ private actor CallService: DirectCallsServing {
     ///   - descriptor: Описание входящего звонка.
     ///   - completion: Обработчик результата регистрации в системе.
     func reportIncoming(_ descriptor: SystemCallDescriptor, completion: @escaping @Sendable (Result<Void, SystemCallingError>) -> Void) {
-        incoming.append(descriptor.id); completion(.success(()))
+        incoming.append(descriptor.id)
+        completion(failIncoming ? .failure(.incomingRejected) : .success(()))
     }
     /// Имитирует запрос CallKit на исходящий звонок с настраиваемым результатом.
     /// - Parameter descriptor: Описание исходящего звонка.
@@ -298,8 +308,9 @@ private actor CallService: DirectCallsServing {
     /// - Parameters:
     ///   - kind: Тип действия.
     ///   - id: Идентификатор звонка.
-    func action(_ kind: SystemCallAction.Kind, id: UUID = CallFixture.call) -> SystemCallAction {
-        SystemCallAction(id: UUID(), callID: id, kind: kind, deadline: Date().addingTimeInterval(30))
+    ///   - now: Время создания команды по часам координатора.
+    func action(_ kind: SystemCallAction.Kind, id: UUID = CallFixture.call, now: Date = Date()) -> SystemCallAction {
+        SystemCallAction(id: UUID(), callID: id, kind: kind, deadline: now.addingTimeInterval(30))
     }
     /// Передаёт подготовленное системное событие координатору звонков.
     /// - Parameter event: Событие для доставки.
@@ -705,6 +716,110 @@ private actor CallSockets: ConferenceSocketFactory {
     clock.advance(25); await calls.tick()
     #expect(calls.ending && calls.mediaSession == nil && engine.closed)
     await gate.release()
+    await calls.close()
+}
+
+@Test @MainActor func directCallClosedAccountReleasesCoordinatorDuringStalledHeartbeat() async throws {
+    let service = CallService(CallFixture.value(.accepted, version: 2)), system = CallSystem(available: false)
+    let sockets = CallSockets(), clock = CallClock(), gate = CallGate()
+    await service.blockHeartbeat(gate)
+    let references = StressCallReferences()
+    do {
+        let engine = CallEngine()
+        let calls = try coordinator(service, system: system, sockets: sockets, engine: engine, now: { clock.now() })
+        references.coordinator = calls; references.engine = engine
+        await calls.reconcile()
+        try await callEventually { await sockets.created.first?.ready != nil }
+        clock.advance(11); await calls.tick()
+        try await callEventually { await gate.started }
+        await calls.close()
+        #expect(engine.closed && calls.mediaSession == nil)
+    }
+    try? await callEventually { references.coordinator == nil && references.engine == nil }
+    #expect(references.coordinator == nil)
+    #expect(references.engine == nil)
+    await gate.release()
+    #expect(await service.ends == 1)
+}
+
+@Test @MainActor func directCallCloseDeadlineReleasesOwnerWhileEndIsStalled() async throws {
+    let service = CallService(CallFixture.value(.accepted, version: 2)), gate = CallGate()
+    let references = StressCallReferences()
+    await service.blockEnd(gate)
+    do {
+        let sockets = CallSockets(), engine = CallEngine()
+        let calls = try coordinator(service, system: CallSystem(available: false), sockets: sockets, engine: engine)
+        references.coordinator = calls
+        references.engine = engine
+        await calls.reconcile()
+        try await callEventually { await sockets.created.first?.ready != nil }
+        await calls.close()
+        #expect(await gate.started)
+        #expect(engine.closed && calls.mediaSession == nil)
+    }
+    try? await callEventually { references.coordinator == nil && references.engine == nil }
+    #expect(references.coordinator == nil)
+    #expect(references.engine == nil)
+    await gate.release()
+    #expect(await service.ends == 1)
+}
+
+@Test @MainActor func directCallExpiresCompletedActionsAcrossLongLivedAccount() async throws {
+    let service = CallService(CallFixture.value(.accepted, version: 2)), system = CallSystem(available: false)
+    let clock = CallClock()
+    let calls = try coordinator(service, system: system, now: { clock.now() })
+    await calls.reconcile()
+    let actions = (0..<100).map { system.action(.setMuted($0.isMultiple(of: 2)), now: clock.now()) }
+    for (index, action) in actions.enumerated() {
+        system.emit(.action(action))
+        try await callEventually { system.completed.count == index + 1 }
+        system.emit(.action(action))
+    }
+    #expect(calls.completedActions.count == 100)
+    clock.advance(31)
+    await calls.tick()
+    #expect(calls.completedActions.count == 0)
+    for action in actions { system.emit(.action(action)) }
+    let next = system.action(.setMuted(true), now: clock.now())
+    system.emit(.action(next))
+    try await callEventually { system.completed.contains { $0.0 == next.id } }
+    #expect(system.completed.count == 101)
+    #expect(calls.completedActions.count == 1)
+    await calls.close()
+}
+
+@Test @MainActor func directCallRetiresSystemReportIDsAfterEachTerminalState() async throws {
+    let service = CallService(), system = CallSystem(), sockets = CallSockets()
+    let calls = DirectCallCoordinator(repository: service, conferenceRepository: try CallFixture.conference(CallConferenceTransport()),
+                                      system: system, sockets: sockets, makeMedia: { CallEngine() }, clientID: CallFixture.device)
+    system.failIncoming = true
+    for index in 1...10 {
+        let rejected = UUID()
+        await service.set(CallFixture.value(incoming: true, id: rejected))
+        await calls.reconcile()
+        await calls.reconcile()
+        #expect(system.incoming.count == index)
+        await service.set(CallFixture.value(.missed, version: 2, incoming: true, id: rejected))
+        await calls.reconcile()
+
+        let connected = UUID()
+        await service.set(CallFixture.value(.accepted, version: 2, incoming: true, id: connected))
+        await calls.reconcile()
+        try await callEventually {
+            let current = await sockets.created
+            guard current.count == index else { return false }
+            return await current.last?.ready != nil
+        }
+        let socket = try #require(await sockets.created.last)
+        try await socket.acknowledge()
+        try await callEventually { system.connected.last == connected }
+        await service.set(CallFixture.value(.ended, version: 3, incoming: true, id: connected))
+        await calls.reconcile()
+        #expect(await socket.closes == 1)
+    }
+    #expect(system.connected.count == 10)
+    #expect(calls.reportedConnected.count == 0)
+    #expect(calls.failedReports.count == 0)
     await calls.close()
 }
 

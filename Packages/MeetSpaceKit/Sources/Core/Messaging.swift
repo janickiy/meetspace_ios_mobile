@@ -180,25 +180,71 @@ public struct MessageDraft: Codable, Equatable, Sendable, Identifiable {
 
 /// REST, mutation responses and WS share this merge rule. A stale page cannot resurrect a tombstone.
 public struct MessageTimeline: Sendable {
-    private var byID: [UUID: ChatMessage] = [:]
+    /// Упорядоченный снимок истории. Повторное чтение не сортирует сообщения и не копирует буфер.
+    public private(set) var messages: [ChatMessage] = []
+    private var positions: [UUID: Int] = [:]
     /// Создаёт пустую локальную историю сообщений.
     public init() {}
-    public var messages: [ChatMessage] {
-        byID.values.sorted { $0.sequence == $1.sequence ? $0.id.uuidString < $1.id.uuidString : $0.sequence < $1.sequence }
-    }
+
     /// Убирает выбранные сообщения из локальной истории.
     /// - Parameter ids: Идентификаторы выбранных сообщений.
     public mutating func remove(_ ids: Set<UUID>) {
-        for id in ids { byID.removeValue(forKey: id) }
+        guard !ids.isEmpty else { return }
+        messages.removeAll { ids.contains($0.id) }
+        rebuildPositions()
     }
     /// Объединяет сообщения одного чата, оставляя для каждого идентификатора самую новую версию.
     /// - Parameters:
     ///   - incoming: Входящие версии сообщений для объединения с историей.
     ///   - conversation: Идентификатор чата.
     public mutating func merge(_ incoming: [ChatMessage], conversation: UUID) {
+        var unordered: [UUID: ChatMessage] = [:]
         for message in incoming where message.conversationId == conversation {
-            if let old = byID[message.id], old.version >= message.version { continue }
-            byID[message.id] = message
+            if let queued = unordered[message.id] {
+                if message.version > queued.version { unordered[message.id] = message }
+                continue
+            }
+            if let index = positions[message.id] {
+                guard messages[index].version < message.version else { continue }
+                if messages[index].sequence == message.sequence {
+                    messages[index] = message
+                    continue
+                }
+            } else if messages.last.map({ Self.precedes($0, message) }) ?? true {
+                positions[message.id] = messages.count
+                messages.append(message)
+                continue
+            }
+            unordered[message.id] = message
         }
+        guard !unordered.isEmpty else { return }
+
+        // Сортируем только старую страницу и записи с изменившимся порядком, затем сливаем за один проход.
+        var page = unordered.values.sorted(by: Self.precedes)[...]
+        var merged: [ChatMessage] = []
+        merged.reserveCapacity(messages.count + page.count)
+        for existing in messages where unordered[existing.id] == nil {
+            while let first = page.first, Self.precedes(first, existing) {
+                merged.append(page.removeFirst())
+            }
+            merged.append(existing)
+        }
+        merged.append(contentsOf: page)
+        messages = merged
+        rebuildPositions()
+    }
+
+    /// Сравнивает порядок сообщений и разрешает совпадения номеров по стабильному идентификатору.
+    /// - Parameters:
+    ///   - lhs: Первое сообщение.
+    ///   - rhs: Второе сообщение.
+    private static func precedes(_ lhs: ChatMessage, _ rhs: ChatMessage) -> Bool {
+        lhs.sequence == rhs.sequence ? lhs.id.uuidString < rhs.id.uuidString : lhs.sequence < rhs.sequence
+    }
+
+    /// Обновляет индекс после сдвига строк при загрузке страницы или удалении.
+    private mutating func rebuildPositions() {
+        positions.removeAll(keepingCapacity: true)
+        for (index, message) in messages.enumerated() { positions[message.id] = index }
     }
 }

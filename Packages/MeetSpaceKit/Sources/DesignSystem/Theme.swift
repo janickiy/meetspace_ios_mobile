@@ -44,7 +44,7 @@ public enum MSTheme {
     /// - Parameters:
     ///   - light: RGB-код для светлого оформления.
     ///   - dark: RGB-код для тёмного оформления.
-    private static func adaptive(_ light: UInt, _ dark: UInt) -> Color {
+    package static func adaptive(_ light: UInt, _ dark: UInt) -> Color {
         #if canImport(UIKit)
         Color(uiColor: UIColor { traits in
             let hex = traits.userInterfaceStyle == .dark ? dark : light

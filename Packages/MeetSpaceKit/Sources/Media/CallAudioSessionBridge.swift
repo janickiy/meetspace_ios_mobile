@@ -33,6 +33,7 @@ import Foundation
     /// Сообщает WebRTC об активации аудиосессии и разрешает звук зарегистрированным медиадвижкам.
     /// - Parameter session: Аудиосессия, активированная CallKit.
     public static func didActivate(_ session: AVAudioSession) {
+        guard !isActive else { return }
         AudioSessionUse.setSystemAudioActive(true)
         isActive = true
         let audio = RTCAudioSession.sharedInstance()
@@ -43,6 +44,7 @@ import Foundation
     /// Отключает звук медиадвижков звонка и передаёт деактивацию в WebRTC.
     /// - Parameter session: Аудиосессия, которую деактивировал CallKit.
     public static func didDeactivate(_ session: AVAudioSession) {
+        guard isActive else { return }
         isActive = false
         let audio = RTCAudioSession.sharedInstance()
         if !owners.isEmpty { audio.isAudioEnabled = false }
@@ -50,10 +52,11 @@ import Foundation
         AudioSessionUse.setSystemAudioActive(false)
     }
 
-    /// Сбрасывает резервы звонков и останавливает их аппаратный звук до следующей активации системой.
+    /// Завершает активацию WebRTC и снимает владельцев звонков сброшенного провайдера.
     public static func reset() {
-        isActive = false
-        if !owners.isEmpty { RTCAudioSession.sharedInstance().isAudioEnabled = false }
+        // При сбросе CallKit может не прислать отдельную деактивацию. Саму AVAudioSession ведёт iOS.
+        if isActive { didDeactivate(AVAudioSession.sharedInstance()) }
+        owners.removeAll()
         AudioSessionUse.resetSystemCalls()
     }
 
@@ -65,6 +68,10 @@ import Foundation
         audio.useManualAudio = true
         audio.isAudioEnabled = isActive
     }
+
+    /// Проверяет, сохранил ли движок право управлять общим аудио после сброса провайдера.
+    /// - Parameter owner: Идентификатор медиадвижка звонка.
+    static func isOwner(_ owner: UUID) -> Bool { owners.contains(owner) }
 
     /// Удаляет владельца и отключает аудио WebRTC, когда завершился последний звонок.
     /// - Parameter owner: Идентификатор освобождаемого медиадвижка.

@@ -1,5 +1,8 @@
 import Foundation
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 import Testing
 import MeetSpaceCore
 import MeetSpaceAPI
@@ -12,6 +15,7 @@ import MeetSpaceRealtime
     weak var session: ConferenceSession?
     weak var engine: SessionEngine?
     weak var broadcast: SessionBroadcast?
+    weak var socket: SessionSocket?
 }
 
 /// Real session orchestration; signaling, capture and ReplayKit are explicit doubles.
@@ -235,7 +239,10 @@ private actor SessionSockets: ConferenceSocketFactory {
     var microphoneAllowed = true, cameraAllowed = true, screenAllowed = false
     var screen = false, rollbacks = 0, screenFrames = 0
     var closeCount = 0, offers = 0
+    var receivedICE: [MeetSpaceMedia.ConferenceICECandidate] = []
+    var frontCamera = true
     var microphoneGate: SessionPermissionGate?
+    var meterGate: SessionPermissionGate?
     var sampledLevels = ConferenceMicrophoneLevels()
     /// Готовит поток событий тестового медиадвижка.
     init() { (events, continuation) = AsyncStream.makeStream() }
@@ -269,7 +276,7 @@ private actor SessionSockets: ConferenceSocketFactory {
     func applyAnswer(_ sdp: String) throws { if closed { throw CancellationError() } }
     /// Принимает ICE-кандидата без установки сетевого соединения.
     /// - Parameter candidate: Кандидат удалённой стороны.
-    func addRemoteCandidate(_ candidate: MeetSpaceMedia.ConferenceICECandidate) {}
+    func addRemoteCandidate(_ candidate: MeetSpaceMedia.ConferenceICECandidate) { receivedICE.append(candidate) }
     /// Применяет к тестовой сессии права на публикацию источников.
     /// - Parameters:
     ///   - microphone: Разрешение микрофона.
@@ -296,9 +303,12 @@ private actor SessionSockets: ConferenceSocketFactory {
         camera = enabled; capture(); continuation.yield(.negotiationNeeded)
     }
     /// Принимает команду переключения камеры без обращения к устройству.
-    func switchCamera() {}
+    func switchCamera() { frontCamera.toggle(); capture() }
     /// Возвращает подготовленные уровни звука участников конференции.
-    func microphoneLevels() async -> ConferenceMicrophoneLevels { sampledLevels }
+    func microphoneLevels() async -> ConferenceMicrophoneLevels {
+        if let meterGate { await meterGate.wait() }
+        return sampledLevels
+    }
     /// Принимает переключение громкой связи без изменения системного аудиомаршрута.
     /// - Parameter enabled: Желаемое состояние громкой связи.
     func setSpeakerEnabled(_ enabled: Bool) {}
@@ -310,12 +320,16 @@ private actor SessionSockets: ConferenceSocketFactory {
     /// - Parameters:
     ///   - trackID: Идентификатор запрошенной дорожки.
     ///   - mirrored: Запрошено ли зеркальное отображение.
-    func videoView(trackID: String, mirrored: Bool) -> AnyView { AnyView(Color.clear) }
+    func videoView(trackID: String, mirrored: Bool) -> AnyView {
+        videoRequests.append(trackID)
+        return AnyView(Color.clear)
+    }
+    var videoRequests: [String] = []
     /// Передаёт событие медиадвижка в тестируемую сессию.
     /// - Parameter value: Медиасобытие для доставки.
     func emit(_ value: ConferenceMediaEvent) { continuation.yield(value) }
     /// Публикует текущие флаги тестового микрофона и камеры.
-    private func capture() { continuation.yield(.captureState(microphone: microphone, camera: camera, frontCamera: true)) }
+    private func capture() { continuation.yield(.captureState(microphone: microphone, camera: camera, frontCamera: frontCamera)) }
 }
 @MainActor private func sessionEventually(_ predicate: @escaping @MainActor () async -> Bool) async throws {
     for _ in 0..<250 {
@@ -324,11 +338,11 @@ private actor SessionSockets: ConferenceSocketFactory {
     }
     throw APIError.timeout
 }
-@MainActor private func joinSession(_ session: ConferenceSession, sockets: SessionSockets,
+@MainActor private func joinSession(_ session: ConferenceSession, sockets: SessionSockets, attempt: Int = 1,
                                    catalog: [[String: Any]] = [], workerICE: [ICEServer]? = nil) async throws -> SessionSocket {
     session.start()
-    try await sessionEventually { await sockets.sockets.count == 1 }
-    let socket = try #require(await sockets.sockets.first)
+    try await sessionEventually { await sockets.sockets.count == attempt }
+    let socket = try #require(await sockets.sockets.last)
     await socket.emit(try SessionFixture.roster())
     try await sessionEventually { await socket.last("media.join") != nil }
     let request = try #require(await socket.last("media.join"))
@@ -348,6 +362,77 @@ private actor SessionSockets: ConferenceSocketFactory {
     try await sessionEventually { await socket.last("media.ready") != nil }
     return try #require(await socket.last("media.ready"))
 }
+
+#if os(macOS)
+/// Uses the real SwiftUI conference layout with a counting media double, without camera access.
+@Test @MainActor func conferenceRoomSpeakerUpdatesPreserveCameraViews() async throws {
+    _ = NSApplication.shared
+    let engine = SessionEngine(), sockets = SessionSockets()
+    let session = ConferenceSession(repository: try SessionFixture.repository(), title: "Fixture",
+        participant: SessionFixture.member, sockets: sockets, makeMedia: { engine })
+    let people = (0..<6).map { ConferenceParticipant(id: UUID(), conferenceId: SessionFixture.room,
+        userId: UUID(), displayName: "Guest \($0)", microphoneEnabled: true, cameraEnabled: true) }
+    var catalog: [[String: Any]] = [], sdp = "v=0\r\n"
+    for (index, person) in people.enumerated() {
+        let peer = UUID().uuidString.lowercased()
+        for kind in ["video", "audio"] {
+            let track = UUID().uuidString.lowercased(), mid = "\(kind.prefix(1))\(index)"
+            catalog.append(["id": track, "streamId": peer, "mediaPeerId": peer, "participantId": person.id.uuidString,
+                            "kind": kind, "source": kind == "video" ? "camera" : "microphone"])
+            sdp += "m=\(kind) 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:\(mid)\r\na=sendonly\r\na=msid:\(peer) \(track)\r\n"
+        }
+    }
+    let socket = try await joinSession(session, sockets: sockets, catalog: catalog)
+    await socket.emit(try SessionFixture.roster(with: people))
+    for i in people.indices {
+        engine.emit(.videoTrackAdded(.init(id: "native-\(i)", mid: "v\(i)", streamID: nil, isLocal: false)))
+    }
+    engine.emit(.connectionState(.connected))
+    let ready = try await answerSession(socket, sdp: sdp)
+    await socket.emit(try SessionFixture.event("ack", ["type": "media.ready"], reply: ready.id))
+    try await sessionEventually { session.phase == .connected && session.videoTracks.count == people.count }
+
+    let root = LiveConferenceView(app: AppModel(), session: session, close: {})
+    let host = NSHostingView(rootView: root)
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1194, height: 834), styleMask: [.borderless], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    window.contentView = host
+    host.layoutSubtreeIfNeeded()
+    try await Task.sleep(for: .milliseconds(100))
+    host.layoutSubtreeIfNeeded()
+    print("STAGE04 initial=\(engine.videoRequests.count) unique=\(Set(engine.videoRequests).count)")
+    #expect(Set(engine.videoRequests).count == people.count)
+    engine.videoRequests.removeAll()
+    for i in 0..<8 {
+        let speaker = i % 2
+        engine.sampledLevels = .init(remoteByMID: ["a\(speaker)": 0.5])
+        try await sessionEventually { session.microphoneLevels[people[speaker].id] != nil }
+        #expect(session.microphoneLevels[people[1 - speaker].id] == nil)
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(20))
+        host.layoutSubtreeIfNeeded()
+    }
+    print("STAGE04 speakers=8 requests=\(engine.videoRequests.count)")
+    #expect(engine.videoRequests.isEmpty)
+    engine.videoRequests.removeAll()
+    let start = ContinuousClock.now
+    for i in 0..<10 {
+        let size = i.isMultiple(of: 2) ? CGSize(width: 756, height: 1158) : CGSize(width: 1194, height: 834)
+        window.setContentSize(size)
+        host.layoutSubtreeIfNeeded()
+    }
+    print("STAGE04 rotations=10 requests=\(engine.videoRequests.count) time=\(start.duration(to: .now))")
+    engine.videoRequests.removeAll()
+    engine.emit(.videoTrackAdded(.init(id: "replacement", mid: "v0", streamID: nil, isLocal: false)))
+    try await sessionEventually {
+        host.layoutSubtreeIfNeeded()
+        return engine.videoRequests.contains("replacement")
+    }
+    #expect(!engine.videoRequests.contains("native-0"))
+    await session.leave()
+}
+#endif
 
 @Test @MainActor func conferenceSessionAppliesCameraChosenBeforeJoining() async throws {
     let sockets = SessionSockets(), engine = SessionEngine()
@@ -458,6 +543,21 @@ private actor SessionSockets: ConferenceSocketFactory {
     await session.leave()
 }
 
+@Test @MainActor func invalidBroadcastFrameStopsOnlyScreenSharing() async throws {
+    let (session, engine, socket, broadcast) = try await screenSession()
+    await session.prepareScreenShare()
+    let id = try #require(broadcast.sessionID)
+    broadcast.event.yield(.started(id))
+    try await sessionEventually { let count = await socket.count("media.offer"); return engine.screen && count > 1 }
+    broadcast.frame.yield(ScreenBroadcastFrame(sessionID: id, width: 2, height: 2, rowBytes: 8,
+                                              timestampNs: 1, pixels: Data()))
+    try await sessionEventually { broadcast.stops == 1 && !engine.screen }
+    #expect(engine.screenFrames == 0)
+    #expect(session.screenShareError == "Не удалось передать экран.")
+    #expect(session.phase == .connected && !engine.closed)
+    await session.leave()
+}
+
 @Test @MainActor func screenConflictRollsBackOnlyScreenAndKeepsConversation() async throws {
     let (session, engine, socket, broadcast) = try await screenSession()
     engine.microphone = true; engine.camera = true
@@ -539,6 +639,58 @@ private actor SessionSockets: ConferenceSocketFactory {
     await session.leave()
 }
 
+@Test @MainActor func conferenceSessionReleasesOwnerDuringStalledMicrophonePermission() async throws {
+    let gate = SessionPermissionGate(), references = StressSessionReferences()
+    do {
+        let sockets = SessionSockets(), engine = SessionEngine()
+        engine.microphoneGate = gate
+        let session = ConferenceSession(repository: try SessionFixture.repository(), title: "Fixture", participant: SessionFixture.member,
+            sockets: sockets, makeMedia: { engine })
+        references.session = session; references.engine = engine
+        session.wantsMicrophone = true
+        _ = try await joinSession(session, sockets: sockets)
+        try await sessionEventually { await gate.started }
+        #expect(await session.awaitDeparture())
+        #expect(engine.closed && !engine.microphone)
+    }
+    try? await sessionEventually { references.session == nil }
+    #expect(references.session == nil)
+    await gate.release()
+    try await sessionEventually { references.engine == nil }
+}
+
+@Test @MainActor func conferenceSessionReleasesOwnerDuringStalledMicrophoneMetering() async throws {
+    let gate = SessionPermissionGate(), references = StressSessionReferences()
+    defer { Task { await gate.release() } }
+    do {
+        let sockets = SessionSockets(), engine = SessionEngine(), replacement = SessionEngine()
+        let session = ConferenceSession(repository: try SessionFixture.repository(), title: "Fixture", participant: SessionFixture.member,
+            sockets: sockets, makeMedia: { engine.closed ? replacement : engine })
+        references.session = session; references.engine = engine
+        engine.meterGate = gate
+        let socket = try await joinSession(session, sockets: sockets)
+        engine.emit(.connectionState(.connected))
+        try await acknowledgeLatestScreenOffer(socket)
+        engine.emit(.captureState(microphone: true, camera: false, frontCamera: true))
+        try await sessionEventually { await gate.started }
+        await session.setForeground(false)
+        #expect(engine.closed && session.microphoneLevels.isEmpty)
+        await session.setForeground(true)
+        let next = try await joinSession(session, sockets: sockets, attempt: 2)
+        replacement.emit(.connectionState(.connected))
+        try await acknowledgeLatestScreenOffer(next)
+        replacement.sampledLevels = .init(local: 0.5)
+        replacement.emit(.captureState(microphone: true, camera: false, frontCamera: true))
+        try await sessionEventually { session.microphoneLevels[SessionFixture.person] != nil }
+        #expect(await session.awaitDeparture())
+        #expect(replacement.closed && session.microphoneLevels.isEmpty)
+    }
+    try? await sessionEventually { references.session == nil }
+    #expect(references.session == nil)
+    await gate.release()
+    try await sessionEventually { references.engine == nil }
+}
+
 @Test @MainActor func conferenceSessionBackgroundInvalidatesPendingPermissionAndUsesFreshEngine() async throws {
     let sockets = SessionSockets(), gate = SessionPermissionGate()
     var engines: [SessionEngine] = []
@@ -602,6 +754,100 @@ private actor SessionSockets: ConferenceSocketFactory {
     await socket.emit(try SessionFixture.event("media.tracks", ["mediaPeerId": SessionFixture.peer.uuidString, "revision": 2, "tracks": []]))
     try await sessionEventually { session.videoTracks.isEmpty }
     await session.leave()
+}
+
+@Test @MainActor func conferenceSessionFiftyJoinLeaveCyclesWithCameraAndMicrophone() async throws {
+    func cycle() async throws -> StressSessionReferences {
+        let (session, engine, socket, broadcast) = try await screenSession()
+        let references = StressSessionReferences()
+        references.engine = engine; references.session = session
+        references.socket = socket; references.broadcast = broadcast
+        await session.toggleCamera()
+        try await sessionEventually { session.camera }
+        // The capture double does not publish a track automatically. Exercise removal of a live preview.
+        let preview = ConferenceVideoTrack(id: engine.localVideoTrackID, mid: nil, streamID: nil, isLocal: true)
+        engine.emit(.videoTrackAdded(preview))
+        try await sessionEventually { session.videoTracks.map(\.id) == [preview.id] }
+        await session.switchCamera()
+        try await sessionEventually { !session.frontCamera }
+        await session.toggleMicrophone()
+        try await sessionEventually { session.microphone }
+        #expect(engine.camera && !engine.frontCamera && engine.microphone)
+        await session.toggleMicrophone()
+        try await sessionEventually { !session.microphone }
+        #expect(!engine.microphone)
+        await session.toggleMicrophone()
+        try await sessionEventually { session.microphone }
+        #expect(engine.microphone && engine.camera && !engine.closed)
+        #expect(await socket.closes == 0)
+        #expect(await session.awaitDeparture())
+        #expect(engine.closeCount == 1 && !engine.camera && !engine.microphone)
+        #expect(await socket.closes == 1)
+        #expect(session.media == nil && session.videoTracks.isEmpty && session.microphoneLevels.isEmpty)
+        return references
+    }
+    for _ in 0..<50 {
+        let references = try await cycle()
+        try await sessionEventually {
+            references.engine == nil && references.session == nil && references.socket == nil && references.broadcast == nil
+        }
+    }
+}
+
+@Test @MainActor func conferenceSessionReplacesScreenReceiverOnTheSameMID() async throws {
+    let sockets = SessionSockets(), engine = SessionEngine(), source = UUID(), owner = UUID(), remotePeer = UUID()
+    let stream = remotePeer.uuidString.lowercased() + "-screen"
+    let catalog: [[String: Any]] = [["id": source.uuidString, "streamId": stream, "mediaPeerId": remotePeer.uuidString,
+                                    "participantId": owner.uuidString, "kind": "video", "source": "video/screen"]]
+    let session = ConferenceSession(repository: try SessionFixture.repository(), title: "Fixture", participant: SessionFixture.member,
+        sockets: sockets, makeMedia: { engine })
+    let socket = try await joinSession(session, sockets: sockets, catalog: catalog)
+    let sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\na=sendonly\r\na=msid:\(stream) \(source.uuidString.lowercased())\r\n"
+    _ = try await answerSession(socket, sdp: sdp)
+    let old = ConferenceVideoTrack(id: "old", mid: "1", streamID: stream, isLocal: false)
+    let next = ConferenceVideoTrack(id: "next", mid: "1", streamID: stream, isLocal: false)
+    engine.emit(.videoTrackAdded(old))
+    try await sessionEventually { session.videoTracks.count == 1 }
+    engine.emit(.videoTrackAdded(next))
+    try await sessionEventually { session.participantID(for: next) == owner }
+    #expect(session.videoTracks.map(\.id) == [next.id])
+    #expect(session.participantID(for: old) == nil)
+    #expect(session.isScreenTrack(next) && !session.isScreenTrack(old))
+    engine.emit(.videoTrackRemoved(old.id))
+    engine.emit(.captureState(microphone: true, camera: false, frontCamera: true))
+    try await sessionEventually { session.microphone }
+    #expect(session.videoTracks.map(\.id) == [next.id])
+    await session.leave()
+}
+
+@Test @MainActor func conferenceSessionReconnectClearsDisconnectNoticeAndRebuildsICE() async throws {
+    let sockets = SessionSockets(), transport = SessionTransport(), first = SessionEngine(), next = SessionEngine()
+    let session = ConferenceSession(repository: try SessionFixture.repository(transport: transport), title: "Fixture",
+        participant: SessionFixture.member, sockets: sockets, makeMedia: { first.closed ? next : first },
+        sleep: { delay in try await Task.sleep(for: .seconds(delay == 2 ? 0.02 : delay)) })
+    let candidate: [String: Any] = ["candidate": "candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host", "sdpMid": "0", "sdpMLineIndex": 0]
+    let ice = try SessionFixture.event("media.ice", ["mediaPeerId": SessionFixture.peer.uuidString, "candidate": candidate])
+    for (offset, engine) in [first, next].enumerated() {
+        let socket = try await joinSession(session, sockets: sockets, attempt: offset + 1)
+        await socket.emit(try SessionFixture.event("media.ice", ["mediaPeerId": UUID().uuidString,
+            "candidate": ["candidate": "candidate:2 1 UDP 2122260223 192.0.2.2 5001 typ host", "sdpMid": "0"]]))
+        await socket.emit(ice); await socket.emit(ice)
+        engine.emit(.connectionState(.connected))
+        try await acknowledgeLatestScreenOffer(socket)
+        try await sessionEventually { session.phase == .connected }
+        #expect(engine.receivedICE.count == 1)
+        #expect(session.error == nil)
+        if offset == 0 {
+            engine.emit(.connectionState(.failed))
+            try await sessionEventually { await socket.closes == 1 }
+            #expect(engine.closeCount == 1 && session.videoTracks.isEmpty)
+        }
+    }
+    #expect(await transport.tickets == 2)
+    #expect(await sockets.calls == 2)
+    #expect(await session.awaitDeparture())
+    #expect(first.closeCount == 1 && next.closeCount == 1)
+    #expect(await sockets.sockets.last?.closes == 1)
 }
 
 @Test func conferenceAudioSampleUsesIntervalEnergyAndRejectsStaleLevels() {
@@ -741,6 +987,25 @@ private actor SessionSockets: ConferenceSocketFactory {
     await gate.release()
     try await Task.sleep(for: .milliseconds(15))
     #expect(await session.awaitDeparture() == false)
+    #expect(await transport.leaves == 1)
+}
+
+@Test @MainActor func conferenceSessionTimedOutLeaveReleasesDiscardedSessionBeforeTransportReturns() async throws {
+    let transport = SessionTransport(), gate = SessionPermissionGate()
+    await transport.blockLeave(gate)
+    let references = StressSessionReferences()
+    do {
+        let session = ConferenceSession(repository: try SessionFixture.repository(transport: transport), title: "Fixture",
+            participant: SessionFixture.member, sleep: { _ in try await Task.sleep(for: .milliseconds(20)) })
+        references.session = session
+        await session.leave()
+        try await sessionEventually { await gate.started }
+        #expect(await session.awaitDeparture() == false)
+    }
+    // Discard the workspace while the transport still ignores cancellation.
+    try? await sessionEventually { references.session == nil }
+    #expect(references.session == nil)
+    await gate.release()
     #expect(await transport.leaves == 1)
 }
 

@@ -153,6 +153,7 @@ public struct DirectConferenceContext: Sendable {
     @ObservationIgnored private var policyVersion: Int64 = -1
     @ObservationIgnored private var revision: Int64 = -1
     @ObservationIgnored private var reconnectCount = 0
+    private static let reconnectNotice = "Соединение прервано. Камера и микрофон выключены."
     @ObservationIgnored private var connectedAt: Date?
     @ObservationIgnored private var iceConfiguration: ICEConfiguration?
     @ObservationIgnored private var pendingMessage: MessageDraft?
@@ -410,17 +411,17 @@ public struct DirectConferenceContext: Sendable {
             try await negotiate(epoch)
             // Permission dialogs must not block processing of policy/kick/ICE events.
             initialDevicesTask = Task { [weak self] in
-                guard let self else { return }
-                if isCurrent(epoch), wantsMicrophone, !microphoneBlocked {
+                // The system permission dialog may outlive both the attempt and the session.
+                if self?.isCurrent(epoch) == true, self?.wantsMicrophone == true, self?.microphoneBlocked == false {
                     do { try await engine.setMicrophoneEnabled(true) }
-                    catch { if isCurrent(epoch) { self.error = mediaMessage(error) } }
+                    catch { if let self, isCurrent(epoch) { self.error = mediaMessage(error) } }
                 }
-                guard isCurrent(epoch) else { await engine.close(); return }
-                if wantsCamera, !cameraBlocked {
+                guard self?.isCurrent(epoch) == true else { await engine.close(); return }
+                if self?.wantsCamera == true, self?.cameraBlocked == false {
                     do { try await engine.setCameraEnabled(true) }
-                    catch { if isCurrent(epoch) { self.error = mediaMessage(error) } }
+                    catch { if let self, isCurrent(epoch) { self.error = mediaMessage(error) } }
                 }
-                guard isCurrent(epoch) else { await engine.close(); return }
+                guard self?.isCurrent(epoch) == true else { await engine.close(); return }
             }
         case "media.answer":
             let answer = try event.payload(ConferenceSignalAnswer.self)
@@ -588,7 +589,12 @@ public struct DirectConferenceContext: Sendable {
                     armConnectionDeadline(seconds: 8, epoch: epoch)
                 }
             case .videoTrackAdded(let track):
-                rawVideoTracks.removeAll { $0.id == track.id }; rawVideoTracks.append(track); syncVideos()
+                // A replacement receiver can arrive before the previous receiver's removal callback.
+                rawVideoTracks.removeAll { previous in
+                    previous.id == track.id || (!track.isLocal && !previous.isLocal &&
+                        track.mid?.isEmpty == false && previous.mid == track.mid)
+                }
+                rawVideoTracks.append(track); syncVideos()
             case .videoTrackRemoved(let id): rawVideoTracks.removeAll { $0.id == id }; syncVideos()
             case .captureState(let mic, let cam, let front):
                 microphone = mic; camera = cam; frontCamera = front
@@ -618,6 +624,7 @@ public struct DirectConferenceContext: Sendable {
     /// - Parameter epoch: Идентификатор попытки подключения, для которой начата операция.
     private func markConnected(_ epoch: UUID) {
         guard isCurrent(epoch), rtcConnected, readyAcknowledged else { return }
+        if error == Self.reconnectNotice { error = nil }
         phase = .connected
         if connectedAt == nil { connectedAt = Date() }
         publishPresence(epoch)
@@ -832,9 +839,7 @@ public struct DirectConferenceContext: Sendable {
                 await stopScreenShare()
             }
         } catch {
-            guard generation == epoch else { return }
-            screenShareError = "Не удалось передать экран."
-            await stopScreenShare()
+            await failScreenShare(epoch: epoch)
         }
     }
     /// Передаёт кадр активной демонстрации в медиадвижок после проверки сессии и разрешений.
@@ -850,11 +855,18 @@ public struct DirectConferenceContext: Sendable {
             try media.pushScreenFrame(frame)
             screenLastTimestamp = frame.timestampNs; screenHasFrame = true; updateScreenState()
         } catch {
-            guard generation == epoch else { return }
-            screenShareError = "Не удалось передать экран."
-            await stopScreenShare()
+            await failScreenShare(epoch: epoch)
         }
     }
+
+    /// Останавливает демонстрацию после ошибки события или кадра текущего подключения.
+    /// - Parameter epoch: Поколение подключения, в котором возникла ошибка.
+    private func failScreenShare(epoch: UUID) async {
+        guard generation == epoch else { return }
+        screenShareError = "Не удалось передать экран."
+        await stopScreenShare()
+    }
+
     /// Останавливает демонстрацию экрана и согласует прекращение публикации с сервером.
     public func stopScreenShare() async {
         if let screenStopTask { await screenStopTask.value; return }
@@ -1091,7 +1103,7 @@ public struct DirectConferenceContext: Sendable {
         wantsCamera = false
         let retryable = Self.isRetryable(failure)
         phase = retryable ? .reconnecting : .failed
-        error = retryable ? "Соединение прервано. Камера и микрофон выключены." : userMessage(failure)
+        error = retryable ? Self.reconnectNotice : userMessage(failure)
         let cleanup = detachAttempt(), epoch = generation
         if !foreground, !isDirectCall { phase = .suspended; return }
         recoveryTask = Task { [weak self] in
@@ -1248,12 +1260,14 @@ public struct DirectConferenceContext: Sendable {
         await detachAttempt().value
         if isDirectCall { completeDeparture(true); return }
         // Capture closes immediately; the workspace keeps this session until awaitDeparture resolves.
-        leaveTask = Task { [weak self] in
-            guard let self else { return }
+        leaveTask = Task { [weak self, repository, conferenceID] in
+            let confirmed: Bool
             do {
                 _ = try await repository.leave(conferenceID)
-                completeDeparture(!departureUncertain && !Task.isCancelled)
-            } catch { completeDeparture(false) }
+                confirmed = !Task.isCancelled
+            } catch { confirmed = false }
+            guard let self else { return }
+            completeDeparture(confirmed && !departureUncertain)
             leaveDeadlineTask?.cancel(); leaveDeadlineTask = nil; leaveTask = nil
         }
         let operation = leaveTask

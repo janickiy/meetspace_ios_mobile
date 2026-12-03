@@ -145,11 +145,14 @@ def scheme(configuration):
     entry = ET.SubElement(entries, "BuildActionEntry", buildForTesting="YES", buildForRunning="YES", buildForProfiling="YES", buildForArchiving="YES", buildForAnalyzing="YES")
     reference(entry, "MeetSpace")
     test = ET.SubElement(root, "TestAction", buildConfiguration="Debug", selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB",
-                         selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.LLDB", shouldUseLaunchSchemeArgsEnv="YES")
+                         selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.LLDB", shouldUseLaunchSchemeArgsEnv="NO")
     testables = ET.SubElement(test, "Testables")
     for name in ("MeetSpaceTests", "MeetSpaceUITests"):
         item = ET.SubElement(testables, "TestableReference", skipped="NO", parallelizable="NO")
         reference(item, name)
+    # The hosted XCTest bundle starts the app before any test can select its dependencies.
+    arguments = ET.SubElement(test, "CommandLineArguments")
+    ET.SubElement(arguments, "CommandLineArgument", argument="-uitesting", isEnabled="YES")
     launch = ET.SubElement(root, "LaunchAction", buildConfiguration=configuration, selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB",
                            selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.LLDB", launchStyle="0", useCustomWorkingDirectory="NO", ignoresPersistentStateOnLaunch="NO", debugDocumentVersioning="YES", allowLocationSimulation="YES")
     reference(ET.SubElement(launch, "BuildableProductRunnable", runnableDebuggingMode="0"), "MeetSpace")

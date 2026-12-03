@@ -48,9 +48,7 @@ public final class BroadcastUploadConnection: @unchecked Sendable {
             _ = try connection.send(.hello, payload: JSONEncoder().encode(BroadcastWire.Hello(sessionID: descriptor.sessionID, nonce: descriptor.nonce)))
             let (kind, data) = try connection.readPacket(timeout: 3)
             guard kind == .welcome, data.isEmpty, !lock.withLock({ finished }) else { throw ScreenBroadcastError.staleSession }
-            DispatchQueue(label: "meetspace.broadcast.extension.control", qos: .userInitiated).async { [weak self] in
-                self?.readControls(connection)
-            }
+            observeControls(connection)
             return descriptor.configuration
         } catch {
             terminate((error as? ScreenBroadcastError) == .timedOut ? .timedOut : .hostUnavailable, notify: false)
@@ -91,18 +89,21 @@ public final class BroadcastUploadConnection: @unchecked Sendable {
         guard let connection = lock.withLock({ finished ? nil : socket }) else { return }
         do { _ = try connection.send(kind) } catch { terminate(.connectionLost, notify: true) }
     }
-    /// Читает запросы проверки связи и подтверждает их до закрытия или тайм-аута.
+    /// Обрабатывает проверки связи в отдельной очереди до закрытия канала или тайм-аута.
     /// - Parameter connection: Соединение, установленное при запуске демонстрации.
-    private func readControls(_ connection: BroadcastSocket) {
-        do {
-            while !lock.withLock({ finished }) {
-                let (kind, bytes) = try connection.readPacket(timeout: 5)
-                guard kind == .heartbeat, bytes.isEmpty else { throw ScreenBroadcastError.invalidFrame }
-                // A paused extension still answers liveness; heartbeat writes do not queue behind video.
-                _ = try connection.send(.heartbeat, dropIfBusy: true)
+    private func observeControls(_ connection: BroadcastSocket) {
+        // The reader owns only the socket so deinit can interrupt a pending read.
+        DispatchQueue(label: "meetspace.broadcast.extension.control", qos: .userInitiated).async { [weak self] in
+            do {
+                while !connection.isStopped {
+                    let (kind, bytes) = try connection.readPacket(timeout: 5)
+                    guard kind == .heartbeat, bytes.isEmpty else { throw ScreenBroadcastError.invalidFrame }
+                    // A paused extension still answers liveness; heartbeat writes do not queue behind video.
+                    _ = try connection.send(.heartbeat, dropIfBusy: true)
+                }
+            } catch {
+                self?.terminate((error as? ScreenBroadcastError) == .timedOut ? .timedOut : .hostUnavailable, notify: true)
             }
-        } catch {
-            terminate((error as? ScreenBroadcastError) == .timedOut ? .timedOut : .hostUnavailable, notify: true)
         }
     }
     /// Однократно закрывает сеанс и при необходимости уведомляет обработчик остановки.

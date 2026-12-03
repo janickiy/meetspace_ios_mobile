@@ -208,6 +208,7 @@ struct RecordingLibraryContent: View {
     private func layoutButton(grid value: Bool) -> some View {
         Button { grid = value } label: {
             WorkspaceIcon(value ? "square.grid.2x2" : "list.bullet", size: 18).frame(width: 44, height: 44)
+                .contentShape([.interaction, .accessibility], Rectangle())
                 .foregroundStyle(grid == value ? MSTheme.accent : MSTheme.muted)
                 .background(grid == value ? MSTheme.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 7))
         }.buttonStyle(.plain).accessibilityLabel(tr(value ? "Плитка" : "Список")).accessibilityAddTraits(grid == value ? .isSelected : [])

@@ -357,7 +357,9 @@ import MeetSpaceCore
         try? peer?.setMicrophoneEnabled(false); try? peer?.setCameraEnabled(false)
         microphoneEnabled = false; cameraEnabled = false; captureChanged()
         try? await setScreenEnabled(false)
-        RTCAudioSession.sharedInstance().isAudioEnabled = false
+        if audioActivated || CallAudioSessionBridge.isOwner(callAudioOwner) {
+            RTCAudioSession.sharedInstance().isAudioEnabled = false
+        }
         if let capturer { await stopCapture(capturer) }
     }
 
@@ -382,8 +384,9 @@ import MeetSpaceCore
         renderers.detachAll()
         peer?.close(); peer = nil
         let audio = RTCAudioSession.sharedInstance()
-        audio.isAudioEnabled = false; audio.remove(self)
+        audio.remove(self)
         if ownsCallAudio { CallAudioSessionBridge.release(callAudioOwner); ownsCallAudio = false }
+        else if audioActivated { audio.isAudioEnabled = false }
         if let capturer { await stopCapture(capturer) }
         self.capturer = nil
         audio.lockForConfiguration()
@@ -435,6 +438,9 @@ import MeetSpaceCore
 
     /// Настраивает категорию голосового чата и при необходимости активирует аудиосессию приложения.
     private func activateAudio() throws {
+        guard !ownsCallAudio || CallAudioSessionBridge.isOwner(callAudioOwner) else {
+            throw ConferenceMediaError.interrupted
+        }
         let audio = RTCAudioSession.sharedInstance()
         audio.lockForConfiguration(); defer { audio.unlockForConfiguration() }
         do {

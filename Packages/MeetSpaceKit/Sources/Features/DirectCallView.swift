@@ -330,7 +330,7 @@ struct PersonalCallStage<Remote: View, Local: View>: View {
 
     private var avatar: some View {
         let size: CGFloat = short ? 82 : compact ? 112 : 150
-        return Text(callInitials(peerName)).font(MSTheme.font(short ? 28 : compact ? 37 : 48, weight: .semibold))
+        return Text(nameInitials(peerName)).font(MSTheme.font(short ? 28 : compact ? 37 : 48, weight: .semibold))
             .lineLimit(1).minimumScaleFactor(0.5)
             .frame(width: size, height: size)
             .foregroundStyle(PersonalCallColors.active)
@@ -362,7 +362,7 @@ struct PersonalSelfPreview<Video: View>: View {
                     if name.isEmpty {
                         WorkspaceIcon("person", size: size * 0.42)
                     } else {
-                        Text(callInitials(name)).font(MSTheme.font(short ? 9 : compact ? 11 : 15))
+                        Text(nameInitials(name)).font(MSTheme.font(short ? 9 : compact ? 11 : 15))
                             .lineLimit(1).minimumScaleFactor(0.5)
                     }
                 }
@@ -443,11 +443,6 @@ struct PersonalCallControl: View {
             }.frame(maxWidth: .infinity, minHeight: compact ? 68 : 78, alignment: .top).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel(tr(label)).accessibilityIdentifier(id)
     }
-}
-
-func callInitials(_ name: String) -> String {
-    let initials = name.split(whereSeparator: \.isWhitespace).prefix(2).compactMap(\.first)
-    return String(initials).uppercased()
 }
 
 private struct DirectCallPresentation: ViewModifier {

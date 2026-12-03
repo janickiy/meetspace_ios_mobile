@@ -34,6 +34,17 @@ struct InstallerBundle {
             [kSecAttrKeyType:kSecAttrKeyTypeRSA,kSecAttrKeyClass:kSecAttrKeyClassPublic] as CFDictionary, nil),
               SecKeyVerifySignature(key, .rsaSignatureMessagePKCS1v15SHA256, files["release.json"]! as CFData, files["release.sig"]! as CFData, nil) else { throw InstallerFailure.response }
     }
+
+    /// Проверяет комплектный сценарий диагностики перед запуском с привилегиями на сервере.
+    /// - Parameter data: Байты preflight.sh из бандла приложения.
+    static func verifiedPreflightScript(_ data: Data) throws -> Data {
+        // This digest is pinned to the same reviewed Android revision as the signed installer.
+        guard sha(data) == "8870d3554d34bd4fb3fb26c6ff2918ac99fdda5101721f168516e2d5c74ded13" else {
+            throw InstallerFailure.response
+        }
+        return data
+    }
+
     /// Собирает исполняемый запрос установщика из проверенного комплекта и параметров команды.
     /// - Parameters:
     ///   - action: Название запрашиваемого действия.

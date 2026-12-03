@@ -141,7 +141,4 @@ public struct DirectCallsRepository: DirectCallsServing {
     /// Отклоняет недопустимый идентификатор вызова или клиента.
     /// - Parameter id: Проверяемый или форматируемый идентификатор из запроса.
     private func valid(_ id: UUID) throws { guard DirectCall.validID(id) else { throw ClientError.invalidInput } }
-    /// Возвращает строковое представление UUID в формате API.
-    /// - Parameter id: Проверяемый или форматируемый идентификатор из запроса.
-    private func sid(_ id: UUID) -> String { id.uuidString.lowercased() }
 }

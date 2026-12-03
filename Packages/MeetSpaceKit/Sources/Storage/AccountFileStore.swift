@@ -87,10 +87,11 @@ public actor AccountFileStore {
         try FilePolicy.validateName(filename)
         var folder = root.appendingPathComponent(directory.uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        var values = URLResourceValues(); values.isExcludedFromBackup = true
-        try folder.setResourceValues(values)
         let destination = folder.appendingPathComponent(filename, isDirectory: false)
         do {
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try folder.setResourceValues(values)
             #if os(iOS)
             try data.write(to: destination, options: [.atomic, .completeFileProtection])
             #else

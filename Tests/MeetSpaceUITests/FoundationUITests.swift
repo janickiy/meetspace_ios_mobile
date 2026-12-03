@@ -5,12 +5,15 @@ import UIKit
 @MainActor final class FoundationUITests: XCTestCase {
     /// Останавливает текущий UI-тест при первом нарушенном утверждении.
     override func setUpWithError() throws {
+        try super.setUpWithError()
         continueAfterFailure = false
     }
 
     /// Запускает приложение в тестовом режиме с русской локалью и возвращает экземпляр для действий XCTest.
     /// - Parameter arguments: Дополнительные параметры запуска, выбирающие тестовый сценарий.
     private func launch(_ arguments: [String] = []) -> XCUIApplication {
+        // Прерванный XCTest может оставить устройство в альбомной ориентации.
+        XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()
         app.launchArguments = ["-uitesting", "-AppleLanguages", "(ru)", "-AppleLocale", "ru_RU"] + arguments
         app.launch()
@@ -316,12 +319,19 @@ import UIKit
         for orientation: UIDeviceOrientation in [.portrait, .landscapeLeft] {
             XCUIDevice.shared.orientation = orientation
             let portrait = orientation == .portrait
+            // Во время поворота iPad ширина и высота меняются местами до конца анимации.
+            // Пока рамка движется, XCTest не может вычислить точку нажатия кнопок.
             let deadline = Date().addingTimeInterval(5)
-            while (window.frame.width < window.frame.height) != portrait && Date() < deadline {
+            var frame = window.frame
+            var stableSamples = 0
+            while stableSamples < 2 && Date() < deadline {
                 Thread.sleep(forTimeInterval: 0.1)
+                let next = window.frame
+                let oriented = portrait ? next.width < next.height : next.width > next.height
+                stableSamples = oriented && !next.isEmpty && frame == next ? stableSamples + 1 : 0
+                frame = next
             }
-            let frame = window.frame
-            XCTAssertTrue(portrait ? frame.width < frame.height : frame.width > frame.height, "\(screen): \(frame)")
+            XCTAssertEqual(stableSamples, 2, "\(screen): \(frame)")
             check(frame)
             // Capture the full display. An app-relative landscape screenshot on iPad
             // can crop the rotated window using its previous portrait coordinates.
@@ -583,6 +593,22 @@ import UIKit
         XCTAssertTrue(unpin.waitForExistence(timeout: 5))
         unpin.tap()
         gallery.tap()
+
+        app.buttons["conferenceChat"].tap()
+        let input = app.descendants(matching: .any)["conferenceChatInput"].firstMatch
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        let textView = app.textViews["conferenceChatInput"]
+        let composer = textView.exists ? textView : app.textFields["conferenceChatInput"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        composer.tap()
+        composer.typeText("Проверка демочата")
+        app.buttons["conferenceChatSend"].tap()
+        XCTAssertTrue(app.staticTexts["Проверка демочата"].waitForExistence(timeout: 5))
+        let gone = NSPredicate(format: "exists == false")
+        let panelClosed = XCTNSPredicateExpectation(predicate: gone, object: app.staticTexts["conferenceChatHeading"])
+        let keyboardClosed = XCTNSPredicateExpectation(predicate: gone, object: app.keyboards.firstMatch)
+        app.buttons["conferencePanelClose"].tap()
+        XCTAssertEqual(XCTWaiter.wait(for: [panelClosed, keyboardClosed], timeout: 10), .completed)
 
         let recording = app.buttons["conferenceRecordings"]
         recording.tap()
@@ -1047,8 +1073,9 @@ import UIKit
                 return "reviewed: measured custom-font scaling; separate AX5 layout coverage"
             }
             let tabs = ["Чаты": "tab.messages", "Встречи": "tab.meetings", "Профиль": "tab.profile"]
+            // На экране приветствия «Встречи» — подпись возможности, вкладок здесь ещё нет.
             if let tabID = tabs[label], let frame = issue.frame,
-               app.buttons[tabID].frame.contains(frame) {
+               app.buttons[tabID].exists, app.buttons[tabID].frame.contains(frame) {
                 return "reviewed: measured custom-font scaling; uncapped multiline tab label"
             }
             return nil
@@ -1457,7 +1484,7 @@ import UIKit
         openProfile(in: app)
         selectAccountSection("profile", in: app)
         let name = app.textFields["profileDisplayName"]
-        XCTAssertTrue(name.waitForExistence(timeout: 5)); name.tap()
+        focusTextField(name, in: app)
         name.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: (name.value as? String ?? "").count) + "Имя iOS\n")
         let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: app.keyboards.firstMatch)
         XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
@@ -1614,25 +1641,37 @@ import UIKit
         XCTAssertTrue(app.buttons["connectServer"].waitForExistence(timeout: 5))
     }
 
-    /// Проверяет отклонение адреса сервера с незащищённой схемой HTTP.
-    func testInvalidHTTPAddressIsRejected() {
-        let app = launch()
+    /// Дожидается раскладки формы с клавиатурой, затем проверяет введённый адрес кнопкой.
+    /// - Parameters:
+    ///   - input: Адрес тестового сервера, который должен целиком попасть в поле.
+    ///   - app: Приложение на стартовом экране.
+    private func checkServerAddress(_ input: String, in app: XCUIApplication) {
         app.buttons["connectServer"].tap()
         let address = app.textFields["serverURL"]
         XCTAssertTrue(address.waitForExistence(timeout: 5))
-        address.tap(); address.typeText("http://fixture.example")
-        app.buttons["checkServer"].tap()
-        XCTAssertTrue(app.otherElements["serverError"].exists || app.staticTexts["serverError"].exists)
+        address.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        address.typeText(input)
+        waitForValue(input, of: address)
+        let check = app.buttons["checkServer"]
+        reveal(check, in: app)
+        check.tap()
+    }
+
+    /// Проверяет отклонение адреса сервера с незащищённой схемой HTTP.
+    func testInvalidHTTPAddressIsRejected() {
+        let app = launch()
+        checkServerAddress("http://fixture.example", in: app)
+        let error = app.descendants(matching: .any).matching(identifier: "serverError").firstMatch
+        guard error.waitForExistence(timeout: 5) else { return XCTFail("Не показана ошибка адреса сервера") }
+        XCTAssertTrue(error.label.contains("Укажите HTTPS-адрес"), error.label)
+        XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "serverVerified").firstMatch.exists)
     }
 
     /// Проверяет переход от подтверждённого сервера к форме входа и блокировку отправки пустой формы.
     func testValidServerAdvancesToAuthenticationWithEmptySubmitDisabled() {
         let app = launch()
-        app.buttons["connectServer"].tap()
-        let address = app.textFields["serverURL"]
-        XCTAssertTrue(address.waitForExistence(timeout: 5))
-        address.tap(); address.typeText("https://fixture.example")
-        app.buttons["checkServer"].tap()
+        checkServerAddress("https://fixture.example", in: app)
         let next = app.buttons["Перейти ко входу"]
         XCTAssertTrue(next.waitForExistence(timeout: 5)); next.tap()
         XCTAssertTrue(app.secureTextFields["Пароль"].waitForExistence(timeout: 5))
@@ -1642,7 +1681,7 @@ import UIKit
     /// Проверяет переход ко входу при открытой клавиатуре и доступ к профилю после повторной попытки с исправленным паролем.
     func testServerCheckWithKeyboardAndLoginRetryReachProfile() {
         XCUIDevice.shared.orientation = .portrait
-        let app = launch(["-auth-retry"])
+        let app = launch(["-auth-retry", "-slow-network"])
         let connect = app.buttons["connectServer"]
         reveal(connect, in: app)
         connect.tap()
@@ -1719,13 +1758,22 @@ import UIKit
     private func login(_ app: XCUIApplication, password: String = "fixture-password") {
         authentication(app)
         let email = app.textFields["Электронная почта"]
-        XCTAssertTrue(email.waitForExistence(timeout: 5)); email.tap(); email.typeText("first@fixture.example")
+        XCTAssertTrue(email.waitForExistence(timeout: 5))
+        let largeText = app.launchArguments.contains("UICTContentSizeCategoryAccessibilityXXXL")
+        if largeText { revealEntireText(email, in: app) }
+        email.tap(); email.typeText("first@fixture.example")
         let secret = app.secureTextFields["Пароль"]
         let submit = app.buttons["authenticationSubmit"]
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            // Follow the form's Next and Go actions. Expanding the iPad keyboard
-            // can move both the password field and submit button during a tap.
-            email.typeText("\n")
+        if UIDevice.current.userInterfaceIdiom == .pad || largeText {
+            // На iPad клавиатура меняет высоту при переходе к полю пароля.
+            // Переход клавишей «Далее» отдельно проверяется при повторном входе.
+            if UIDevice.current.userInterfaceIdiom == .pad && !largeText {
+                waitForValue("first@fixture.example", of: email)
+                reveal(secret, in: app)
+                secret.tap()
+            } else {
+                email.typeText("\n")
+            }
             secret.typeText(password)
             XCTAssertTrue(submit.isEnabled)
             secret.typeText("\n")
@@ -1805,7 +1853,7 @@ import UIKit
         guard let image = screenshot.image.cgImage else { return false }
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["en-US"]
+        request.recognitionLanguages = ["ru-RU", "en-US"]
         request.usesLanguageCorrection = false
         do { try VNImageRequestHandler(cgImage: image, options: [:]).perform([request]) }
         catch { return false }
@@ -1813,7 +1861,8 @@ import UIKit
             guard let text = observation.topCandidates(1).first else { return nil }
             return (text.string.filter { $0.isLetter }.lowercased(), text.confidence, observation.boundingBox)
         }
-        var title = recognized.first(where: { $0.0 == "savepassword" && $0.1 >= 0.8 })?.2
+        let russianTitle = recognized.first(where: { $0.0 == "сохранитьпароль" && $0.1 >= 0.8 })?.2
+        var title = russianTitle ?? recognized.first(where: { $0.0 == "savepassword" && $0.1 >= 0.8 })?.2
         if title == nil {
             // At AX5 the observed system heading wraps into two Vision observations.
             // Only join adjacent, left-aligned Save above Password?, never a Save button.
@@ -1825,8 +1874,9 @@ import UIKit
                 }
             }
         }
+        let declineText = russianTitle == nil ? "notnow" : "несейчас"
         guard let title,
-              let decline = recognized.first(where: { $0.0 == "notnow" && $0.1 >= 0.8 }),
+              let decline = recognized.first(where: { $0.0 == declineText && $0.1 >= 0.8 }),
               decline.2.maxY < title.minY else { return false }
         let attachment = XCTAttachment(screenshot: screenshot)
         attachment.name = "system-password-prompt-before-decline"
@@ -1842,6 +1892,75 @@ import UIKit
         XCTAssertTrue(app.staticTexts["authenticationError"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["tab.messages"].exists)
         capture(app, name: "stage03-authentication-error")
+    }
+
+    /// Отправляет приложение в фон через Home и проверяет возврат без перезапуска.
+    /// - Parameter app: Запущенное приложение с открытым экраном сценария.
+    private func backgroundAndResume(_ app: XCUIApplication) {
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5) || app.state == .runningBackgroundSuspended)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+    }
+
+    /// Проверяет сохранение черновика после поворота и возврата из фона, затем отправляет его в тот же чат.
+    func testChatDraftSurvivesRotationAndBackground() {
+        let original = XCUIDevice.shared.orientation
+        defer { XCUIDevice.shared.orientation = original }
+        XCUIDevice.shared.orientation = .portrait
+        let app = launch(["-slow-network"])
+        login(app)
+        let composer = app.textFields["messageComposer"]
+        let draft = "Проверка черновика"
+        typeMessage(draft, into: composer, in: app)
+        checkOrientations(app, screen: "chat-draft") { _ in
+            waitForValue(draft, of: composer)
+        }
+        backgroundAndResume(app)
+        waitForValue(draft, of: composer)
+        // В альбомной ориентации клавиатура может занимать всю область истории iPhone.
+        XCUIDevice.shared.orientation = .portrait
+        let send = app.buttons["sendMessage"]
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true AND hittable == true"), object: send)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed)
+        waitForValue(draft, of: composer)
+        send.tap()
+        XCTAssertTrue(sentMessage(draft, in: app).waitForExistence(timeout: 10))
+    }
+
+    /// Проверяет восстановление конференции после сворачивания без самопроизвольного включения захвата.
+    func testConferenceResumesAfterRotationWithCaptureOff() {
+        let original = XCUIDevice.shared.orientation
+        defer { XCUIDevice.shared.orientation = original }
+        XCUIDevice.shared.orientation = .portrait
+        let app = launch(["-slow-network"])
+        createConference(app, title: "Возврат из фона")
+        joinConference(app)
+        let mic = app.buttons["conferenceMic"], camera = app.buttons["conferenceCamera"]
+        for control in [mic, camera] {
+            control.tap()
+            waitForValue("Включён", of: control)
+        }
+        checkOrientations(app, screen: "conference-active") { _ in
+            XCTAssertTrue(mic.isHittable && camera.isHittable)
+        }
+        backgroundAndResume(app)
+        for control in [mic, camera] {
+            let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: control)
+            XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 10), .completed)
+            waitForValue("Выключен", of: control)
+            XCTAssertTrue(control.isEnabled)
+        }
+        leaveConference(app)
+    }
+
+    /// Находит подтверждённое сообщение в истории чата, исключая превью в боковой колонке iPad.
+    /// - Parameters:
+    ///   - text: Полный текст отправленного сообщения.
+    ///   - app: Приложение с открытым диалогом.
+    private func sentMessage(_ text: String, in app: XCUIApplication) -> XCUIElement {
+        app.otherElements.matching(NSPredicate(format: "identifier BEGINSWITH %@", "message."))
+            .staticTexts[text]
     }
 
     /// Проходит вход, отправку сообщения в личный чат и выход из учётной записи.
@@ -1866,7 +1985,7 @@ import UIKit
         let composer = app.textFields["messageComposer"]
         typeMessage("Проверка сообщения", into: composer, in: app)
         app.buttons["sendMessage"].tap()
-        let sent = app.staticTexts["Проверка сообщения"]
+        let sent = sentMessage("Проверка сообщения", in: app)
         XCTAssertTrue(sent.waitForExistence(timeout: 5))
         capture(app, name: "stage03-live-thread")
         sent.tap()
@@ -1886,9 +2005,16 @@ import UIKit
         XCTAssertTrue(app.buttons["tab.profile"].isHittable)
         app.buttons["tab.profile"].tap()
         XCTAssertTrue(app.buttons["profileMenu.accounts"].waitForExistence(timeout: 5))
-        capture(app, name: "stage03-live-profile")
         let signOut = app.buttons["account.logout"]
-        reveal(signOut, in: app)
+        // На iPad системное предложение иногда появляется только после перехода в профиль.
+        if let decline = passwordDismissButton(app), decline.isHittable {
+            decline.tap()
+        } else if signOut.exists && !signOut.isHittable {
+            _ = dismissInaccessiblePasswordPrompt(app)
+        }
+        revealEntireText(signOut, in: app)
+        XCTAssertTrue(signOut.isHittable)
+        capture(app, name: "stage03-live-profile")
         signOut.tap()
         let logout = app.buttons["Выйти"]
         XCTAssertTrue(logout.waitForExistence(timeout: 5)); logout.tap()
@@ -1913,7 +2039,13 @@ import UIKit
                 Thread.sleep(forTimeInterval: 0.5)
                 continue
             }
-            if composer.exists && composer.isHittable {
+            // During a navigation push AX can expose the field before it has a valid activation point.
+            if composer.exists {
+                let frame = composer.frame
+                guard !frame.isEmpty, app.windows.firstMatch.frame.contains(frame), composer.isHittable else {
+                    Thread.sleep(forTimeInterval: 0.1)
+                    continue
+                }
                 if tappedComposer && keyboard.exists { return composer }
                 if !tappedComposer {
                     composer.tap(); tappedComposer = true
@@ -2007,6 +2139,18 @@ import UIKit
         XCTAssertTrue(app.textFields["messageComposer"].waitForExistence(timeout: 10))
     }
 
+    /// Дожидается клавиатуры перед вводом в поле, которое появляется во время перехода.
+    /// - Parameters:
+    ///   - field: Поле ввода на открывшемся экране.
+    ///   - app: Приложение, в котором ожидается экранная клавиатура.
+    private func focusTextField(_ field: XCUIElement, in app: XCUIApplication) {
+        reveal(field, in: app)
+        field.tap()
+        let keyboard = app.keyboards.firstMatch
+        if !keyboard.waitForExistence(timeout: 2) { field.tap() }
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+    }
+
     /// Входит в тестовый аккаунт, создаёт встречу и ожидает появления кнопки подключения.
     /// - Parameters:
     ///   - app: Приложение на экране подключения к серверу.
@@ -2018,10 +2162,12 @@ import UIKit
         let create = app.buttons["createConference"]
         XCTAssertTrue(create.waitForExistence(timeout: 10)); create.tap()
         let name = app.textFields["conferenceTitle"]
-        XCTAssertTrue(name.waitForExistence(timeout: 5)); reveal(name, in: app); name.tap()
-        // The iPad sheet can expose its field before the presentation accepts focus.
-        if !app.keyboards.firstMatch.waitForExistence(timeout: 2) { name.tap() }
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5)); name.typeText(title)
+        focusTextField(name, in: app)
+        name.typeText(title)
+        // «Готово» снимает фокус. Ждём окончания сдвига карточки перед нажатием.
+        name.typeText("\n")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(name.value as? String, title)
         let submit = app.buttons["conferenceCreateSubmit"]
         for _ in 0..<3 where !submit.isHittable { app.swipeUp() }
         XCTAssertTrue(submit.isEnabled); submit.tap()
@@ -2753,7 +2899,14 @@ extension FoundationUITests {
         let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
             MainActor.assumeIsolated {
                 guard keyboard.exists, keyboard.frame.height > 100, composer.isHittable else { return false }
-                return (0...140).contains(keyboard.frame.minY - composer.frame.maxY)
+                let gap = keyboard.frame.minY - composer.frame.maxY
+                // На планшете между полем и клавиатурой остаётся панель вкладок.
+                if !phone, chats.exists {
+                    let tab = chats.frame
+                    guard tab.minY >= composer.frame.maxY, tab.maxY <= keyboard.frame.minY else { return false }
+                    return (0...140).contains(gap - tab.height)
+                }
+                return (0...140).contains(gap)
             }
         }, object: nil)
         let result = XCTWaiter.wait(for: [settled], timeout: 5)
@@ -3030,22 +3183,55 @@ extension FoundationUITests {
             let menu = app.buttons["chat.menu"]
             XCTAssertTrue(menu.waitForExistence(timeout: 8)); menu.tap()
             app.buttons["chat.action.info"].tap()
-            let emptyMedia = app.staticTexts["В этом чате пока нет медиа."]
-            XCTAssertTrue(emptyMedia.waitForExistence(timeout: 10))
-            XCTAssertFalse(app.buttons["Загрузить ещё"].exists)
-            XCTAssertFalse(app.buttons["Более ранние сообщения"].exists)
+            let card = app.descendants(matching: .any)[sheet].firstMatch
+            XCTAssertTrue(card.waitForExistence(timeout: 5))
+            // На iPad список диалогов и история меняются под модальным окном.
+            // Прокручиваем только карточку, не привязываясь к номерам остальных ScrollView.
+            func showInCard(_ element: XCUIElement) {
+                XCTAssertTrue(element.waitForExistence(timeout: 10))
+                for _ in 0..<4 where !element.isHittable {
+                    card.scrollViews.firstMatch.swipeUp()
+                }
+                XCTAssertTrue(element.isHittable)
+            }
+            showInCard(card.staticTexts["В этом чате пока нет медиа."])
+            XCTAssertFalse(card.buttons["Загрузить ещё"].exists)
+            XCTAssertFalse(card.buttons["Более ранние сообщения"].exists)
             capture(app, name: "\(sheet)-empty-paged-materials")
 
-            app.buttons["chatInfo.tab.link"].tap()
-            let linkPredicate = NSPredicate(format: "label CONTAINS %@", "https://example.org/\(path)")
-            let link = app.descendants(matching: .any).matching(linkPredicate).firstMatch
-            XCTAssertTrue(link.waitForExistence(timeout: 10))
+            let linksTab = card.buttons["chatInfo.tab.link"]
+            showInCard(linksTab)
+            linksTab.tap()
+            XCTAssertTrue(linksTab.isSelected)
+            func link(_ suffix: String) -> XCUIElement {
+                let predicate = NSPredicate(format: "label CONTAINS %@", "https://example.org/\(suffix)")
+                return card.descendants(matching: .any).matching(predicate).firstMatch
+            }
+            // В низком окне вкладка уже видна, а конец первой страницы ещё ниже области прокрутки.
+            // У группы материалы приходят из истории после ответа 404, у контакта — с двух страниц.
+            if sheet == "chatContactSheet" {
+                showInCard(link("contact-current"))
+            }
+            showInCard(link(path))
             capture(app, name: "\(sheet)-paged-link")
             let close = app.buttons["\(sheet).close"]
             XCTAssertTrue(close.isHittable); close.tap()
+            XCTAssertTrue(card.waitForNonExistence(timeout: 5))
+            returnToConversationList(row, in: app)
+        }
+    }
+
+    /// Возвращает список переписок в узкой раскладке и проверяет доступность строки в обеих раскладках.
+    /// - Parameters:
+    ///   - row: Переписка, из которой открыт диалог.
+    ///   - app: Приложение с открытым диалогом.
+    private func returnToConversationList(_ row: XCUIElement, in app: XCUIApplication) {
+        if !row.exists || !row.isHittable {
             let back = app.buttons["chat.back"]
             XCTAssertTrue(back.waitForExistence(timeout: 5)); back.tap()
         }
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        XCTAssertTrue(row.isHittable)
     }
 
     /// Проверяет изменение настроек из заголовка тестового чата и операции с историей переписки.
@@ -3092,7 +3278,6 @@ extension FoundationUITests {
         XCTAssertTrue(confirm.waitForExistence(timeout: 5)); confirm.tap()
         XCTAssertTrue(app.staticTexts["Пока нет сообщений"].waitForExistence(timeout: 8))
         XCTAssertFalse(message.exists)
-        app.buttons["chat.back"].tap()
-        XCTAssertTrue(chat.waitForExistence(timeout: 5))
+        returnToConversationList(chat, in: app)
     }
 }

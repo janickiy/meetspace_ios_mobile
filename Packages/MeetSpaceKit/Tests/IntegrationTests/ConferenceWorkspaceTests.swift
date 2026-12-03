@@ -55,6 +55,12 @@ private actor ConferenceWorkspaceBackend: RequestTransport {
     var readGate: ConferenceWorkspaceGate?
     var guestGate: ConferenceWorkspaceGate?
     var failLeave = false
+    private var failingRequest: String?
+
+    /// Отклоняет один запрос после подтверждённого вступления по ссылке.
+    /// - Parameter path: Окончание пути запроса, который должен получить HTTP 503.
+    func failNextRequest(endingIn path: String) { failingRequest = path }
+
     /// Задаёт начальное состояние встречи на тестовом сервере.
     /// - Parameter status: Статус, возвращаемый клиенту.
     init(status: String = "active") { self.status = status }
@@ -71,7 +77,8 @@ private actor ConferenceWorkspaceBackend: RequestTransport {
     /// - Parameter gate: Точка синхронизации запроса.
     func blockGuest(_ gate: ConferenceWorkspaceGate) { guestGate = gate }
     /// Настраивает отказ сервера при запросе выхода из встречи.
-    func rejectLeave() { failLeave = true }
+    /// - Parameter rejected: Вернуть ли ошибку вместо результата выхода.
+    func rejectLeave(_ rejected: Bool = true) { failLeave = rejected }
     /// Возвращает текущее описание тестовой конференции.
     func conference() -> Conference { Conference(id: room, ownerId: Fixture.userID, title: "Fixture", status: status) }
     /// Создаёт запись гостя или участника для ответа о членстве.
@@ -109,6 +116,10 @@ private actor ConferenceWorkspaceBackend: RequestTransport {
     func send(_ request: URLRequest, limit: Int, uploadFile: URL?, progress: TransferProgress?) async throws -> NetworkResponse {
         let path = request.url!.path, method = request.httpMethod ?? "GET"
         requests.append(method + " " + path)
+        if let failingRequest, path.hasSuffix(failingRequest) {
+            self.failingRequest = nil
+            return NetworkResponse(status: 503)
+        }
         if path.hasSuffix("/auth/me") { return try Fixture.response(["user": Fixture.user()]) }
         if path.hasSuffix("/auth/logout") { return NetworkResponse(status: 200) }
         if path.contains("/conference-invites/") {
@@ -237,6 +248,64 @@ private func conferenceWorkspaceWait(_ condition: @escaping @Sendable () async -
     #expect(workspace.call == nil)
     #expect(await backend.count("/start") == 0)
     #expect(await backend.count("/leave") == 1)
+}
+
+@Test(arguments: ["active", "scheduled"])
+@MainActor func conferenceWorkspaceFailedInviteSetupLeavesBeforeRetry(status: String) async throws {
+    let backend = ConferenceWorkspaceBackend(status: status)
+    let workspace = try conferenceWorkspace(backend)
+    let code = String(repeating: "a", count: 32)
+    let room = await backend.conference()
+    let failingPath = status == "active" ? "/conferences/" + room.id.uuidString.lowercased() : "/start"
+    await backend.failNextRequest(endingIn: failingPath)
+
+    #expect(await workspace.joinInvitation(code) == false)
+    #expect(workspace.call == nil && !workspace.busy && workspace.error != nil)
+    #expect(await backend.count("/join") == 1)
+    #expect(await backend.count("/leave") == 1)
+
+    #expect(await workspace.joinInvitation(code))
+    #expect(workspace.call?.conferenceID == room.id)
+    #expect(await backend.count("/leave") == 1)
+    await workspace.close()
+}
+
+@Test @MainActor func conferenceWorkspaceRetriesUnconfirmedInviteDepartureBeforeAnotherJoin() async throws {
+    let backend = ConferenceWorkspaceBackend(status: "scheduled")
+    let workspace = try conferenceWorkspace(backend)
+    let room = await backend.conference()
+    let code = String(repeating: "a", count: 32)
+    await backend.failNextRequest(endingIn: "/start")
+    await backend.rejectLeave()
+
+    #expect(await workspace.joinInvitation(code) == false)
+    #expect(await backend.count("/leave") == 1)
+    await workspace.join(room)
+    #expect(workspace.call == nil && !workspace.busy && workspace.error != nil)
+    #expect(await backend.count("/leave") == 2)
+    #expect(await backend.count("/join") == 1)
+    #expect(await backend.count("/start") == 1)
+
+    await backend.rejectLeave(false)
+    #expect(await workspace.joinInvitation(code))
+    #expect(workspace.call?.conferenceID == room.id)
+    #expect(await backend.count("/leave") == 3)
+    #expect(await backend.count("/join") == 2)
+    await workspace.close()
+}
+
+@Test @MainActor func conferenceWorkspaceCloseRetriesUnconfirmedInviteDeparture() async throws {
+    let backend = ConferenceWorkspaceBackend(status: "scheduled")
+    let workspace = try conferenceWorkspace(backend)
+    await backend.failNextRequest(endingIn: "/start")
+    await backend.rejectLeave()
+    #expect(await workspace.joinInvitation(String(repeating: "a", count: 32)) == false)
+
+    await backend.rejectLeave(false)
+    await workspace.close()
+    #expect(workspace.call == nil)
+    #expect(await backend.count("/leave") == 2)
+    #expect(await backend.count("/join") == 1)
 }
 
 @Test @MainActor func conferenceWorkspaceOwnerInvitationStartsScheduledMeeting() async throws {

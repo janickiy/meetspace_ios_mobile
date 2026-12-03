@@ -71,7 +71,7 @@ struct LiveChatGroupSheet: View {
 
     var body: some View {
         let count = members?.count ?? conversation.memberCount
-        ChatInfoSheet(name: conversation.title, status: count.map(chatMemberCount) ?? tr("Групповой чат"),
+        ChatInfoSheet(name: conversation.title, status: count.map(participantCountText) ?? tr("Групповой чат"),
                       group: true, edit: conversation.canManage ? edit : nil) {
             groupDetails(conversation.title, description: conversation.description)
             ChatInfoMembers(count: count) {
@@ -99,12 +99,12 @@ struct LiveChatGroupSheet: View {
     }
 }
 
-private func contactDetails(_ name: String, bio: String?, email: String?) -> some View {
+@MainActor private func contactDetails(_ name: String, bio: String?, email: String?) -> some View {
     ChatInfoDetails(fields: [("Имя", name), ("О себе", bio.flatMap { $0.isEmpty ? nil : $0 } ?? tr("Не указано")),
                              ("Email", email.flatMap { $0.isEmpty ? nil : $0 } ?? tr("Не указан"))])
 }
 
-private func groupDetails(_ name: String, description: String) -> some View {
+@MainActor private func groupDetails(_ name: String, description: String) -> some View {
     ChatInfoDetails(fields: [("Название", name), ("Описание", description.isEmpty ? tr("Описание не добавлено") : description)])
 }
 
@@ -115,7 +115,7 @@ struct DemoChatInfoSheet: View {
 
     var body: some View {
         ChatInfoSheet(name: contact.name, initials: contact.initials,
-                      status: contact.group ? chatMemberCount(contact.members.count) : tr("В сети"),
+                      status: contact.group ? participantCountText(contact.members.count) : tr("В сети"),
                       group: contact.group, call: contact.group ? nil : call) {
             if contact.group {
                 groupDetails(contact.name, description: contact.description)
@@ -364,7 +364,7 @@ private struct ContactMaterials: View {
                 .aspectRatio(1, contentMode: .fit)
                 .overlay {
                     if let url, file.mimeType.hasPrefix("image/") {
-                        AsyncImage(url: url) { image in image.resizable().scaledToFill() } placeholder: { mediaLabel(file) }
+                        LocalThumbnail(request: .init(source: .file(url), maxPixelSize: 768)) { mediaLabel(file) }
                     } else { mediaLabel(file) }
                 }.clipShape(RoundedRectangle(cornerRadius: 9))
         } else {

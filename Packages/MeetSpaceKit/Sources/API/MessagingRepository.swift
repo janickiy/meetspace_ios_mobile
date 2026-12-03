@@ -367,8 +367,7 @@ public struct MessagingRepository: Sendable {
             guard resolve(info.url) == (try EndpointURL.make(client.account.server, path: path)) else { throw ClientError.scopeMismatch }
             response = try await client.request("GET", path: path, limit: Int(attachment.size), progress: progress)
         } else {
-            guard let url = URL(string: info.url), url.scheme == "https", url.host != nil,
-                  url.user == nil, url.password == nil, url.fragment == nil else { throw APIError.tls }
+            guard let url = URL(string: info.url), SecureEndpointScheme.https.allows(url) else { throw APIError.tls }
             // Signed object-store URLs never receive API credentials, even on the same host.
             response = try await downloads.send(URLRequest(url: url), limit: Int(attachment.size), uploadFile: nil, progress: progress)
             try requireSuccess(response)
@@ -388,9 +387,6 @@ public struct MessagingRepository: Sendable {
     /// Формирует путь API выбранного чата.
     /// - Parameter id: Идентификатор чата.
     private func scope(_ id: UUID) -> [String] { ["conversations", sid(id)] }
-    /// Форматирует UUID в нижнем регистре для API.
-    /// - Parameter id: Идентификатор ресурса, включаемый в путь запроса.
-    private func sid(_ id: UUID) -> String { id.uuidString.lowercased() }
     /// Формирует параметры запроса следующей страницы материалов или чатов.
     /// - Parameter cursor: Курсор продолжения из предыдущего ответа. Для первой страницы передайте nil.
     private func pageQuery(_ cursor: String?) -> [URLQueryItem] {

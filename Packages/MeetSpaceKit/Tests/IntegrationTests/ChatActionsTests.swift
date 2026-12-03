@@ -18,7 +18,15 @@ private func chatResponse(_ messages: [ChatMessage]) throws -> NetworkResponse {
 private func chatTransport(_ messages: [ChatMessage]) -> RoutedTransport {
     RoutedTransport { request, _ in
         if request.url!.path.hasSuffix("/messages") || request.url!.path.hasSuffix("/messages/search") { return try chatResponse(messages) }
-        return try Fixture.response(["item": JSONSerialization.jsonObject(with: Fixture.conversation())])
+        var item = try #require(JSONSerialization.jsonObject(with: Fixture.conversation()) as? [String: Any])
+        if let last = messages.last {
+            item["lastMessageId"] = last.id.uuidString
+            item["preview"] = last.text
+        }
+        if request.url!.path.hasSuffix("/conversations") {
+            return try Fixture.response(["items": [item], "unreadCount": 0])
+        }
+        return try Fixture.response(["item": item])
     }
 }
 private func chatClient(_ transport: RoutedTransport) throws -> AuthenticatedClient {
@@ -30,18 +38,27 @@ private func chatClient(_ transport: RoutedTransport) throws -> AuthenticatedCli
     let transport = chatTransport(messages), store = MemoryHiddenChatMessagesStore()
     let client = try chatClient(transport)
     let first = MessagingModel(client: client, sockets: ChatActionSockets(), hiddenMessages: store)
+    await first.refreshConversations()
+    let row = try #require(first.conversations.first)
+    #expect(row.lastMessageID == messages[1].id)
+    #expect(first.conversationPreview(row) == "two")
     await first.open(Fixture.conversationID)
     await first.searchMessages("one")
     first.beginMessageSelection(); first.toggleAllMessages()
     #expect(first.selectedMessages.map(\.text) == ["one", "two"])
     first.reply = messages[0]; first.editing = messages[1]; first.text = "edited"
     #expect(await first.hideSelectedMessages())
+    #expect(first.conversationPreview(row).isEmpty)
     #expect(first.timeline.messages.isEmpty && first.searchResults.isEmpty && first.historyState == .empty)
     #expect(first.reply == nil && first.editing == nil && first.text.isEmpty)
     await first.reloadHistory(Fixture.conversationID)
     #expect(first.timeline.messages.isEmpty)
     await first.close()
     let reopened = MessagingModel(client: client, sockets: ChatActionSockets(), hiddenMessages: store)
+    await reopened.refreshConversations()
+    let restoredRow = try #require(reopened.conversations.first)
+    #expect(restoredRow.preview == "two")
+    #expect(reopened.conversationPreview(restoredRow).isEmpty)
     await reopened.open(Fixture.conversationID)
     #expect(reopened.timeline.messages.isEmpty)
     #expect(await transport.requests.allSatisfy { $0.httpMethod != "DELETE" })

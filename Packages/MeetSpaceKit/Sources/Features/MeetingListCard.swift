@@ -98,16 +98,10 @@ struct MeetingListCard<Value: Identifiable>: View {
 
     @ViewBuilder private var attendees: some View {
         if let count = item.attendees {
-            let noun: String = switch (count % 100, count % 10) {
-            case (11...14, _): "участников"
-            case (_, 1): "участник"
-            case (_, 2...4): "участника"
-            default: "участников"
-            }
             let organizer = wide && !item.mine ? item.owner.map { " · " + $0 } ?? "" : ""
             HStack(spacing: 4) {
                 WorkspaceIcon("person.2", size: 12)
-                Text("\(count) " + tr(noun) + organizer)
+                Text(participantCountText(count) + organizer)
             }.font(MSTheme.font(10)).foregroundStyle(MSTheme.muted).frame(minHeight: 15)
         }
     }

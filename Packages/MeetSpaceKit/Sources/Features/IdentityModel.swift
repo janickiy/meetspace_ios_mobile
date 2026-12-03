@@ -36,7 +36,7 @@ import MeetSpaceCalling
 
     /// Читает сохранённый список аккаунтов и восстанавливает рабочее пространство активного пользователя.
     public func restore() async {
-        guard !busy else { return }
+        guard !busy, messaging == nil else { return }
         busy = true; defer { busy = false }
         do {
             index = try await dependencies.accounts.load().validated()
@@ -85,6 +85,11 @@ import MeetSpaceCalling
             let signed = try await AuthenticationGateway(origin: server, transport: dependencies.transport())
                 .login(email: normalized, password: password, previousCookie: cookie)
             var next = index; try next.upsert(signed.account)
+            // Both clients use the same secure-store key on password reauthentication.
+            if messaging?.account.id == signed.account.id {
+                await retireWorkspace()
+                messaging = nil
+            }
             try await dependencies.credentials.write(WireJSON.encoder().encode(signed.credentials), for: signed.account.key)
             do { try await dependencies.accounts.save(next) }
             catch {
@@ -101,7 +106,12 @@ import MeetSpaceCalling
     /// - Parameter account: Аккаунт из локального списка.
     public func switchAccount(_ account: AccountRecord) async {
         guard !busy, index.accounts.contains(where: { $0.id == account.id }) else { return }
-        busy = true; error = nil; defer { busy = false }
+        error = nil
+        if messaging?.account.id == account.id {
+            addingAccount = false
+            return
+        }
+        busy = true; defer { busy = false }
         do { try await activateStored(account, allowOffline: true) }
         catch { self.error = userMessage(error) }
     }
@@ -124,15 +134,17 @@ import MeetSpaceCalling
                 await conferences?.close(); conferences = nil
                 pushRemoved = await notifications.detach()
                 await messaging?.close(); messaging = nil
-            } else if let data = try await dependencies.credentials.read(account.key) {
-                target = client(account, credentials: try WireJSON.decoder().decode(SessionCredentials.self, from: data).validated())
+            } else if let data = try await dependencies.credentials.read(account.key),
+                      let saved = try? WireJSON.decoder().decode(SessionCredentials.self, from: data).validated() {
+                target = client(account, credentials: saved)
             } else { target = nil }
             if !active, let target { pushRemoved = await notifications.cleanup(repository: NotificationDeviceRepository(client: target)) }
             let revoked = try await target?.close(logout: true) ?? false
             try await dependencies.credentials.delete(account.key)
-            try await AccountFileStore(account: account).clear()
+            let filesRemoved = await clearTemporaryFiles(for: account)
             var next = index; next.remove(account.id)
             try await dependencies.accounts.save(next); index = next
+            if !filesRemoved { error = userMessage(ClientError.storage) }
             if !revoked { information = "Аккаунт удалён с устройства. Завершение сессии на сервере не подтверждено." }
             if !pushRemoved {
                 information = "Аккаунт удалён с устройства. Удаление push-привязки на сервере не подтверждено; новые регистрации заблокированы до повторного входа и очистки."
@@ -184,7 +196,7 @@ import MeetSpaceCalling
         _ = try? await client.close()
         var localClean = pushClean
         do { try await dependencies.credentials.delete(account.key) } catch { localClean = false }
-        do { try await AccountFileStore(account: account).clear() } catch { localClean = false }
+        if !(await clearTemporaryFiles(for: account)) { localClean = false }
         do { try await DeviceHiddenChatMessagesStore.shared.erase(scope: account.id) } catch { localClean = false }
         index.remove(account.id)
         do { try await dependencies.accounts.save(index) } catch { localClean = false }
@@ -202,7 +214,7 @@ import MeetSpaceCalling
         if try await notifications.isAccountDeletionConfirmed(origin: account.server, userID: account.user.id) {
             var cleaned = true
             do { try await dependencies.credentials.delete(account.key) } catch { cleaned = false }
-            do { try await AccountFileStore(account: account).clear() } catch { cleaned = false }
+            if !(await clearTemporaryFiles(for: account)) { cleaned = false }
             do { try await DeviceHiddenChatMessagesStore.shared.erase(scope: account.id) } catch { cleaned = false }
             index.remove(account.id)
             do { try await dependencies.accounts.save(index) } catch { cleaned = false }
@@ -224,11 +236,23 @@ import MeetSpaceCalling
             _ = try? await candidate.close()
             if error is ClientError, [ClientError.sessionExpired, .accountMismatch].contains(error as? ClientError ?? .storage) {
                 try await dependencies.credentials.delete(account.key)
+                _ = await clearTemporaryFiles(for: account)
                 var next = index; next.remove(account.id)
                 try await dependencies.accounts.save(next); index = next
             }
             throw error
         }
+    }
+
+    /// Удаляет временные вложения и записи выбранного аккаунта и возвращает итог очистки.
+    /// - Parameter account: Аккаунт, чьи временные файлы удаляются.
+    private func clearTemporaryFiles(for account: AccountRecord) async -> Bool {
+        var cleared = true
+        do { try await AccountFileStore(account: account).clear() }
+        catch { cleared = false }
+        do { try URLSessionRecordingDownloader.clearCache(for: account) }
+        catch { cleared = false }
+        return cleared
     }
 
     /// Создаёт API-клиент, привязанный к серверу и учётным данным одного аккаунта.
@@ -240,11 +264,10 @@ import MeetSpaceCalling
                             transport: dependencies.transport())
     }
 
-    /// Подключает модели рабочего пространства к авторизованному клиенту.
-    /// - Parameter client: Клиент открываемого аккаунта.
-    private func install(_ client: AuthenticatedClient) async {
-        epoch = UUID(); let current = epoch
-        sessionEvents?.cancel()
+    /// Закрывает прежнее рабочее пространство и дожидается записи обновлённой сессии.
+    private func retireWorkspace() async {
+        epoch = UUID()
+        sessionEvents?.cancel(); sessionEvents = nil
         await closeFeatures()
         if let previous = messaging {
             notifications.suspendDelivery()
@@ -254,6 +277,13 @@ import MeetSpaceCalling
             await previous.close()
             _ = try? await previous.client.close()
         }
+    }
+
+    /// Подключает модели рабочего пространства к авторизованному клиенту.
+    /// - Parameter client: Клиент открываемого аккаунта.
+    private func install(_ client: AuthenticatedClient) async {
+        await retireWorkspace()
+        let current = epoch
         let workspace = MessagingModel(client: client, downloads: dependencies.transport(), sockets: dependencies.sockets)
         messaging = workspace; addingAccount = false
         calendar = CalendarModel(repository: CalendarRepository(client: client), preferences: dependencies.calendarPreferences(client.account.key))
@@ -297,6 +327,7 @@ import MeetSpaceCalling
                 self.messaging = nil; self.addingAccount = false
                 do {
                     try await self.dependencies.credentials.delete(client.account.key)
+                    _ = await self.clearTemporaryFiles(for: client.account)
                     var next = self.index; next.remove(client.account.id)
                     try await self.dependencies.accounts.save(next); self.index = next
                     self.error = "Сессия завершена. Войдите снова."

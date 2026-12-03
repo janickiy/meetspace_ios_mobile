@@ -128,7 +128,7 @@ import MeetSpaceAPI
         downloading = true; progress = 0; error = nil
         await clearLocalFiles()
         guard valid(epoch), transferID == operationID else { return }
-        let task = Task { [repository, downloads] in
+        let task = Task { [weak self, repository, downloads] in
             try await repository.download(conferenceID: row.conference.id, recordingID: row.id, fileID: fileID, using: downloads) { [weak self] value in
                 Task { @MainActor in if self?.valid(epoch) == true && self?.transferID == operationID { self?.progress = value } }
             }
@@ -219,8 +219,12 @@ import MeetSpaceAPI
     /// Закрывает библиотеку, отменяет загрузку и очищает данные текущего аккаунта.
     public func close() async {
         guard !closed else { return }; closed = true; generation = UUID()
-        playbackURL = nil; exportURL = nil; selected = nil; items = []; conferenceItems = [:]; modes = []; nextCursor = nil
-        await cancelDownload(); await downloads.close(); loading = false; controlling = false; error = nil
+        let cleanup = releaseSelection()
+        items = []; conferenceItems = [:]; modes = []; nextCursor = nil
+        // A cancelled transfer may need the downloader to close before it can return.
+        await downloads.close()
+        await cleanup.value
+        loading = false; controlling = false
     }
     /// Удаляет временные файлы, выделенные для проигрывателя и экспорта.
     private func clearLocalFiles() async {

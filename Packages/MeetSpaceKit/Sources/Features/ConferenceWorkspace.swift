@@ -24,6 +24,8 @@ import MeetSpaceBroadcast
     @ObservationIgnored private var epoch = UUID()
     @ObservationIgnored private var closed = false
     @ObservationIgnored private var departing: ConferenceSession?
+    @ObservationIgnored private var pendingInvitationDeparture: UUID?
+    @ObservationIgnored private var invitationLeaveTask: Task<Bool, Never>?
     /// Создаёт рабочее пространство для списка встреч и подключения к ним.
     /// - Parameters:
     ///   - repository: Репозиторий встреч аккаунта.
@@ -131,18 +133,27 @@ import MeetSpaceBroadcast
         guard !busy, !closed, call == nil, mediaAvailable() else { return false }
         busy = true; error = nil; defer { busy = false }
         guard await completeDeparture() else { return false }
+        var joinedID: UUID?
         do {
             let code = try ConferenceInviteGateway.inviteCode(from: input, origin: repository.origin)
             let membership = try await repository.joinInvite(code: code)
-            guard !closed else { _ = try? await repository.leave(membership.conferenceId); return false }
+            joinedID = membership.conferenceId
+            guard !closed else { throw CancellationError() }
             var conference = try await repository.read(membership.conferenceId)
-            guard !closed else { _ = try? await repository.leave(membership.conferenceId); return false }
+            guard !closed else { throw CancellationError() }
             if ["created", "scheduled"].contains(conference.status), conference.ownerId == repository.userID {
                 conference = try await repository.transition(conference.id, action: "start")
             }
-            guard !closed else { _ = try? await repository.leave(membership.conferenceId); return false }
+            guard !closed else { throw CancellationError() }
             install(conference, membership: membership); return true
-        } catch { if !closed { self.error = userMessage(error) }; return false }
+        } catch {
+            if let joinedID {
+                pendingInvitationDeparture = joinedID
+                guard await resolveInvitationDeparture() else { return false }
+            }
+            if !closed { self.error = userMessage(error) }
+            return false
+        }
     }
     /// Отменяет запланированную или завершает активную встречу организатора.
     /// - Parameter conference: Встреча текущего организатора.
@@ -186,9 +197,28 @@ import MeetSpaceBroadcast
         await previous.leave()
         if call?.id == previous.id { departing = previous; call = nil }
     }
+    /// Подтверждает выход после неудачного открытия приглашения. Повторный вход и закрытие аккаунта ждут один запрос.
+    private func resolveInvitationDeparture() async -> Bool {
+        if let invitationLeaveTask { return await invitationLeaveTask.value }
+        guard let id = pendingInvitationDeparture else { return true }
+        let task = Task {
+            defer { invitationLeaveTask = nil }
+            do {
+                _ = try await repository.leave(id)
+                pendingInvitationDeparture = nil
+                return true
+            } catch {
+                if !closed { self.error = "Сервер не подтвердил предыдущий выход. Повторный вход пока недоступен." }
+                return false
+            }
+        }
+        invitationLeaveTask = task
+        return await task.value
+    }
     /// Ожидает завершения предыдущего выхода перед открытием следующей комнаты.
     private func completeDeparture() async -> Bool {
-        guard let departing else { return !closed }
+        guard await resolveInvitationDeparture(), !closed else { return false }
+        guard let departing else { return true }
         guard await departing.awaitDeparture() else {
             error = "Сервер не подтвердил предыдущий выход. Повторный вход пока недоступен."
             return false
@@ -200,6 +230,8 @@ import MeetSpaceBroadcast
     public func close() async {
         closed = true; epoch = UUID()
         hasMore = false; loadingMore = false; nextOffset = 0
-        await dismissCall(); meetings = []
+        await dismissCall()
+        _ = await resolveInvitationDeparture()
+        meetings = []
     }
 }

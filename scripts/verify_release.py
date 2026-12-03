@@ -125,10 +125,20 @@ def source_checks():
     check("source.app_icon", icon_ok, "AppIcon catalog contains a 1024-pixel icon and is selected for compilation")
     pinned = json.loads((ROOT / "Packages/MeetSpaceKit/Package.resolved").read_text())["pins"]
     package = (ROOT / "Packages/MeetSpaceKit/Package.swift").read_text()
-    expected = json.loads((ROOT / "docs/beta-0.2.0/dependencies.json").read_text())["pins"]
-    check("source.dependency_pin", pinned == expected and
+    dependency_baseline = json.loads((ROOT / "docs/beta-0.2.0/dependencies.json").read_text())
+    check("source.dependency_pin", pinned == dependency_baseline["pins"] and
           any(p["identity"] == "webrtc" and p["state"] == {"revision": "3cc466ea040e5dcd1344697bf211dc4c079d1a0c", "version": "156.0.0"} for p in pinned) and
-          'exact: "156.0.0"' in package, "Resolved dependencies match the reviewed beta pins, including unchanged WebRTC")
+          'exact: "156.0.0"' in package, "Resolved remote dependencies match the reviewed pins, including unchanged WebRTC")
+    ssh, = dependency_baseline["localPackages"]
+    vendor = ROOT / "Packages/MeetSpaceKit/Vendor/swift-nio-ssh"
+    files = sorted([path for path in (vendor / "Sources").rglob("*") if path.is_file()] +
+                   [vendor / "Package.swift", vendor / "LICENSE.txt"])
+    manifest = "".join(f"{path.relative_to(vendor).as_posix()}\t{hashlib.sha256(path.read_bytes()).hexdigest()}\n"
+                       for path in files)
+    check("source.local_ssh_patch", ssh["identity"] == "swift-nio-ssh" and ssh["path"] == "Vendor/swift-nio-ssh" and
+          '.package(path: "Vendor/swift-nio-ssh")' in package and not any(p["identity"] == "swift-nio-ssh" for p in pinned) and
+          len(files) == ssh["files"] and hashlib.sha256(manifest.encode()).hexdigest() == ssh["treeSHA256"],
+          "SwiftPM uses the reviewed local NIOSSH library with the ECDSA fix")
     version_settings_match = all(
         settings.get("MARKETING_VERSION") == MARKETING_VERSION and settings.get("CURRENT_PROJECT_VERSION") == BUILD_NUMBER
         and settings.get("MEETSPACE_RELEASE_VERSION") == RELEASE_VERSION for settings in (app, ext))
@@ -269,6 +279,7 @@ def main():
                       "BroadcastExtension/Info.plist", "BroadcastExtension/MeetSpaceBroadcast.entitlements",
                       "BroadcastExtension/PrivacyInfo.xcprivacy", "MeetSpace.xcodeproj/project.pbxproj",
                       "Packages/MeetSpaceKit/Package.swift", "Packages/MeetSpaceKit/Package.resolved",
+                      "Packages/MeetSpaceKit/Vendor/swift-nio-ssh/Package.swift",
                       "scripts/generate_xcode_project.py", "scripts/release_version.py", "scripts/verify_release.py",
                       "VERSION", "docs/beta-0.2.0/dependencies.json"]
     source_hashes = {path: hashlib.sha256((ROOT / path).read_bytes()).hexdigest()

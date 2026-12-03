@@ -3,6 +3,14 @@ import Testing
 @testable import MeetSpaceBroadcast
 
 @Suite(.serialized) struct BroadcastTests {
+    /// Фиксирует двоичный заголовок и предельные размеры сообщений протокола MSB1.
+    @Test func wireSignatureAndPayloadLimits() {
+        let header = BroadcastWire.header(kind: .frame, count: 0x102)
+        #expect(header == Data([0x4D, 0x53, 0x42, 0x31, 0, 0, 0, 4, 0, 0, 1, 2]))
+        #expect(BroadcastWire.Kind.frame.maximumPayloadBytes == 3_686_452)
+        #expect(BroadcastWire.Kind.hello.maximumPayloadBytes == 2_048)
+    }
+
     /// Проверяет границы размеров кадра и привязку сообщения протокола к сеансу трансляции.
     @Test func frameBoundsAndWireLease() throws {
         let id = UUID(), configuration = ScreenBroadcastConfiguration()
@@ -53,6 +61,30 @@ import Testing
         await controller.stop()
     }
 
+    /// Прерывание расширения даёт одно событие с исходной причиной и освобождает канал для следующего сеанса.
+    @Test @MainActor func extensionStopPreservesReasonExactlyOnceAcrossRestart() async throws {
+        let directory = URL(fileURLWithPath: "/tmp/msb-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let controller = AppGroupScreenBroadcastController(directory: directory, extensionBundleID: "test")
+        var events = controller.events.makeAsyncIterator()
+        try await controller.prepare()
+        let first = try #require(controller.sessionID)
+        let connection = BroadcastUploadConnection(directory: directory)
+        _ = try await Task.detached { try connection.start(onStop: { _ in }) }.value
+        #expect(await events.next() == .started(first))
+        connection.finish(reason: .memoryPressure)
+        #expect(await events.next() == .stopped(first, .memoryPressure))
+        #expect(controller.sessionID == nil)
+        await controller.stop()
+
+        try await controller.prepare()
+        let second = try #require(controller.sessionID)
+        await controller.stop()
+        let next = await events.next()
+        #expect(next == .stopped(second, .user))
+    }
+
     /// Проверяет единственного владельца подготовленной трансляции и отмену до запуска расширения.
     @Test @MainActor func onlyOnePreparedOwnerAndCancelBeforeExtension() async throws {
         let directory = URL(fileURLWithPath: "/tmp/msb-" + UUID().uuidString)
@@ -77,6 +109,7 @@ import Testing
         let connection = BroadcastUploadConnection(directory: directory)
         let result = AsyncStream<ScreenBroadcastStopReason>.makeStream()
         _ = try connection.start(onStop: { result.continuation.yield($0); result.continuation.finish() })
+        defer { connection.finish() }
         var iterator = result.stream.makeAsyncIterator()
         #expect(await iterator.next() == .timedOut)
         await host.stop()

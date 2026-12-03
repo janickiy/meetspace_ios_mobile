@@ -143,6 +143,41 @@ private struct Timeout: Error {}
     #expect(model.connectionError == nil)
 }
 
+@Test @MainActor func registrationReturnsToRegistrationAfterChangingServer() async throws {
+    let (model, probe, store) = fixture()
+    let previous = try ServerOrigin("https://old.example")
+    let replacement = try ServerOrigin("https://new.example")
+    model.configuration.server = previous
+    model.show(.register)
+    model.show(.connect, server: model.authenticationServer)
+    #expect(model.connectionPrefill == previous)
+    model.checkServer(replacement.url.absoluteString)
+    try await until { await probe.pending("new.example") }
+    await probe.finish("new.example", result: .success(version))
+    try await until { await model.probeState == .content }
+    await model.continueToLogin()
+    #expect(model.onboarding == .register && model.authenticationServer == replacement)
+    #expect(await store.value.server == replacement)
+}
+
+@Test @MainActor func demoCatalogChoosesServerBeforeOpeningRequestedAuthForm() async throws {
+    for form in [AppModel.Onboarding.login, .register] {
+        let (model, probe, _) = fixture()
+        model.enterDemo()
+        model.leaveDemo()
+        model.show(form)
+        #expect(model.onboarding == .connect && model.authenticationServer == nil)
+        await model.continueToLogin()
+        #expect(model.onboarding == .connect)
+        model.checkServer("https://meet.example")
+        try await until { await probe.pending("meet.example") }
+        await probe.finish("meet.example", result: .success(version))
+        try await until { await model.probeState == .content }
+        await model.continueToLogin()
+        #expect(model.onboarding == form && model.authenticationServer?.displayName == "meet.example")
+    }
+}
+
 @Test @MainActor func tabsPreserveIndependentPathsAndDemoExitClearsThem() {
     let (model, _, _) = fixture()
     #expect(!model.isDemo)

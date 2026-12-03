@@ -8,12 +8,8 @@ import MeetSpaceCore
     static let shared = AppPlatformRuntime()
     let calling = SystemCallingFactory.make()
     let notifications = NormalPushNotificationsFactory.make()
-    let voip: any VoIPPushNotifications
-    /// Связывает обработчик VoIP-уведомлений с общим сервисом системных звонков.
-    private init() {
-        voip = VoIPPushNotificationsFactory.make(calling: calling)
-        // The audited server has no VoIP token/payload contract. No registry is enabled here.
-    }
+
+    private init() {}
 }
 
 @MainActor final class MeetSpaceAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {

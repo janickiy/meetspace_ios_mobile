@@ -67,17 +67,8 @@
       "kind": "remoteSourceControl",
       "location": "https://github.com/apple/swift-nio.git",
       "state": {
-        "revision": "6e02c7a2467cf22526ac54521d4230d8c5890e62",
-        "version": "2.90.0"
-      }
-    },
-    {
-      "identity": "swift-nio-ssh",
-      "kind": "remoteSourceControl",
-      "location": "https://github.com/Wellz26/swift-nio-ssh.git",
-      "state": {
-        "revision": "b93961a2988607a756cbc21a811f406f27aa9ab6",
-        "version": "0.3.4"
+        "revision": "77b84ac2cd2ac9e4ac67d19f045fd5b434f56967",
+        "version": "2.101.0"
       }
     },
     {
@@ -97,6 +88,17 @@
         "revision": "3cc466ea040e5dcd1344697bf211dc4c079d1a0c",
         "version": "156.0.0"
       }
+    }
+  ],
+  "localPackages": [
+    {
+      "identity": "swift-nio-ssh",
+      "path": "Vendor/swift-nio-ssh",
+      "upstream": "https://github.com/Wellz26/swift-nio-ssh",
+      "revision": "b93961a2988607a756cbc21a811f406f27aa9ab6",
+      "patch": "https://github.com/apple/swift-nio-ssh/commit/31cdc3c",
+      "files": 69,
+      "treeSHA256": "005c3dcae22aa2b1720fe5986c13be3d4e1071bfaf323c23255ce771c64e03eb"
     }
   ]
 }

@@ -83,16 +83,7 @@ struct RecordingLibraryEntry: Identifiable {
         duration.map { String(format: "%02lld:%02lld", Int64($0 / 60), Int64($0 % 60)) }
     }
 
-    var peopleText: String? {
-        guard let count = participantCount else { return nil }
-        let noun: String = switch (count % 100, count % 10) {
-        case (11...14, _): "участников"
-        case (_, 1): "участник"
-        case (_, 2...4): "участника"
-        default: "участников"
-        }
-        return "\(count) " + tr(noun)
-    }
+    var peopleText: String? { participantCount.map(participantCountText) }
 }
 
 extension RecordingLibraryEntry {

@@ -7,7 +7,6 @@ final class BoundedUpload: NSObject, URLSessionDataDelegate, @unchecked Sendable
     private let progress: TransferProgress?
     private let lock = NSLock()
     private var session: URLSession?
-    private var task: URLSessionUploadTask?
     private var continuation: CheckedContinuation<(Data, URLResponse), any Error>?
     private var response: URLResponse?
     private var responseLimit = 0
@@ -33,7 +32,7 @@ final class BoundedUpload: NSObject, URLSessionDataDelegate, @unchecked Sendable
                 let task = session.uploadTask(with: request, fromFile: file)
                 let start = lock.withLock {
                     guard !finished else { return false }
-                    self.session = session; self.task = task; self.continuation = continuation
+                    self.session = session; self.continuation = continuation
                     return true
                 }
                 if start { task.resume() }
@@ -134,7 +133,7 @@ final class BoundedUpload: NSObject, URLSessionDataDelegate, @unchecked Sendable
             guard !finished else { return (nil, nil) }
             finished = true
             let pending = (continuation, session)
-            continuation = nil; session = nil; task = nil; response = nil; buffer = Data()
+            continuation = nil; session = nil; response = nil; buffer = Data()
             return pending
         }
         pending.1?.invalidateAndCancel()

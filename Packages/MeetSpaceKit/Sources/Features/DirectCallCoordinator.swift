@@ -67,13 +67,14 @@ import MeetSpaceCalling
     @ObservationIgnored private var lastHeartbeatAttempt: Date?
     @ObservationIgnored private var lastRefresh = Date.distantPast
     @ObservationIgnored private var reported: Set<UUID> = []
-    @ObservationIgnored private var reportedConnected: Set<UUID> = []
-    @ObservationIgnored private var failedReports: Set<UUID> = []
+    @ObservationIgnored private(set) var reportedConnected: Set<UUID> = []
+    @ObservationIgnored private(set) var failedReports: Set<UUID> = []
     @ObservationIgnored private var pendingAnswer: SystemCallAction?
     @ObservationIgnored private var actionTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var actionDeadlines: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var actions: [UUID: SystemCallAction] = [:]
-    @ObservationIgnored private var completedActions: Set<UUID> = []
+    // CallKit expires the action at its deadline. Before then, suppress duplicate deliveries by ID.
+    @ObservationIgnored private(set) var completedActions: [UUID: Date] = [:]
 
     /// Создаёт координатор личных звонков аккаунта и запускает обработку системных событий и периодическую сверку.
     /// - Parameters:
@@ -138,7 +139,7 @@ import MeetSpaceCalling
         defer { if valid(current) { busy = false } }
         do {
             let call = try await repository.create(targetUserID: peer.id, clientRequestID: requestID, clientID: clientID)
-            guard valid(current) else { await compensate(call); return }
+            guard valid(current) else { await Self.compensate(call, repository: repository, clientID: clientID); return }
             guard call.callerUserId == repository.userID, call.calleeUserId == peer.id,
                   call.callerClientId == clientID.uuidString.lowercased() else { throw ClientError.scopeMismatch }
             await apply(call)
@@ -340,7 +341,7 @@ import MeetSpaceCalling
             reported.insert(incoming.id)
             do { try await system.requestStart(descriptor(incoming)) }
             catch {
-                guard valid(current), currentCall?.id == incoming.id else { return }
+                guard valid(current), currentCall?.id == incoming.id, currentCall?.isTerminal == false else { return }
                 failedReports.insert(incoming.id)
                 self.error = "Системный звонок не запущен. Вызов отменяется."
                 await terminate(reportReason: .failed); return
@@ -355,7 +356,7 @@ import MeetSpaceCalling
                 let current = epoch
                 do { try await system.reportIncoming(descriptor(incoming)) }
                 catch {
-                    guard valid(current) else { return }
+                    guard valid(current), currentCall?.id == incoming.id, currentCall?.isTerminal == false else { return }
                     failedReports.insert(incoming.id); reported.remove(incoming.id)
                     self.error = "Системный экран входящего звонка недоступен. Завершите вызов и попробуйте снова."
                 }
@@ -415,7 +416,10 @@ import MeetSpaceCalling
         defer { if valid(current) { busy = false } }
         do {
             let call = try await repository.accept(id, clientID: clientID)
-            guard valid(current), !Task.isCancelled, !ending else { await compensate(call); return }
+            guard valid(current), !Task.isCancelled, !ending else {
+                await Self.compensate(call, repository: repository, clientID: clientID)
+                return
+            }
             await apply(call)
             guard call.status == .accepted, call.ownsMedia(userID: repository.userID, clientID: clientID) else {
                 if let action { finish(action, succeeded: false) }; pendingAnswer = nil; return
@@ -482,9 +486,9 @@ import MeetSpaceCalling
     private func receiveSystem(_ event: SystemCallEvent) async {
         switch event {
         case .action(let action):
-            guard !completedActions.contains(action.id), actions[action.id] == nil else { return }
-            guard currentCall?.id == action.callID, action.deadline > now() else { finish(action, succeeded: false); return }
+            guard action.deadline > now(), completedActions[action.id] == nil, actions[action.id] == nil else { return }
             actions[action.id] = action
+            guard currentCall?.id == action.callID else { finish(action, succeeded: false); return }
             let current = epoch
             actionDeadlines[action.id] = Task { [weak self] in
                 guard let self else { return }
@@ -526,9 +530,10 @@ import MeetSpaceCalling
     /// Завершает просроченную системную команду и обрабатывает её влияние на вызов.
     /// - Parameter action: Системная команда с истёкшим сроком ожидания.
     private func actionTimedOut(_ action: SystemCallAction) async {
-        guard currentCall?.id == action.callID, actions[action.id] != nil else { return }
+        guard actions[action.id] != nil else { return }
         actionTasks[action.id]?.cancel(); finish(action, succeeded: false)
         if pendingAnswer?.id == action.id { pendingAnswer = nil }
+        guard currentCall?.id == action.callID else { return }
         switch action.kind {
         case .answer, .start:
             error = "Системный звонок не подключился вовремя."
@@ -545,8 +550,8 @@ import MeetSpaceCalling
     ///   - action: Выполненная системная команда.
     ///   - succeeded: Успешно ли выполнена команда.
     private func finish(_ action: SystemCallAction, succeeded: Bool) {
-        guard completedActions.insert(action.id).inserted else { return }
-        actions.removeValue(forKey: action.id)
+        guard actions.removeValue(forKey: action.id) != nil else { return }
+        completedActions[action.id] = action.deadline
         actionDeadlines.removeValue(forKey: action.id)?.cancel()
         actionTasks.removeValue(forKey: action.id)
         system.completeAction(id: action.id, succeeded: succeeded)
@@ -573,6 +578,10 @@ import MeetSpaceCalling
     /// Обновляет длительность звонка, отправляет heartbeat и при необходимости сверяет состояние с сервером.
     func tick() async {
         guard !closed else { return }
+        if !completedActions.isEmpty {
+            let date = now()
+            completedActions = completedActions.filter { $0.value > date }
+        }
         if let call = currentCall, let accepted = call.acceptedAt {
             elapsedSeconds = call.isTerminal ? Int(clamping: call.durationSec) : max(0, Int(now().timeIntervalSince(accepted)))
         } else { elapsedSeconds = 0 }
@@ -585,15 +594,19 @@ import MeetSpaceCalling
                       let id = currentCall?.id {
                 lastHeartbeatAttempt = now(); heartbeatCallID = id
                 let current = epoch
-                heartbeatTask = Task { [weak self] in
-                    guard let self else { return }
-                    defer { if valid(current), heartbeatCallID == id { heartbeatTask = nil; heartbeatCallID = nil } }
+                heartbeatTask = Task { [weak self, repository, clientID] in
+                    guard !Task.isCancelled else { return }
+                    defer {
+                        if let self, self.valid(current), self.heartbeatCallID == id, !Task.isCancelled {
+                            self.heartbeatTask = nil; self.heartbeatCallID = nil
+                        }
+                    }
                     do {
                         let call = try await repository.heartbeat(id, clientID: clientID)
-                        guard valid(current), currentCall?.id == id, !ending, !Task.isCancelled else { return }
+                        guard let self, valid(current), currentCall?.id == id, !ending, !Task.isCancelled else { return }
                         lastHeartbeat = now(); await apply(call)
                     } catch {
-                        guard valid(current), currentCall?.id == id else { return }
+                        guard let self, valid(current), currentCall?.id == id, !Task.isCancelled else { return }
                         self.error = userMessage(error)
                     }
                 }
@@ -630,6 +643,11 @@ import MeetSpaceCalling
     ///   - call: Завершённый звонок.
     ///   - reason: Причина завершения для системного интерфейса.
     private func reportEnd(_ call: DirectCall, reason: SystemCallEndReason) {
+        // A local end can precede REST confirmation. Keep deduplication until the call is retired.
+        if closed || call.isTerminal || currentCall?.id != call.id {
+            reportedConnected.remove(call.id)
+            failedReports.remove(call.id)
+        }
         if reported.remove(call.id) != nil { system.reportEnded(callID: call.id, reason: reason, at: now()) }
     }
     /// Проверяет, принадлежит ли ожидающий результат текущему поколению координатора.
@@ -645,8 +663,11 @@ import MeetSpaceCalling
         }
     }
     /// Отменяет или завершает оставшийся активным звонок, если его медиа принадлежат этому клиенту.
-    /// - Parameter call: Звонок, подтверждённый сервером после отмены локальной операции.
-    private func compensate(_ call: DirectCall) async {
+    /// - Parameters:
+    ///   - call: Активный звонок, требующий завершения на сервере.
+    ///   - repository: Сервис аккаунта, которому принадлежал звонок.
+    ///   - clientID: Устройство, управлявшее медиа этого звонка.
+    private static func compensate(_ call: DirectCall, repository: any DirectCallsServing, clientID: UUID) async {
         guard call.isActive, call.ownsMedia(userID: repository.userID, clientID: clientID) else { return }
         if call.status == .ringing { _ = try? await repository.cancel(call.id, clientID: clientID) }
         else { _ = try? await repository.end(call.id, clientID: clientID) }
@@ -661,20 +682,25 @@ import MeetSpaceCalling
         for task in actionTasks.values { task.cancel() }; actionTasks.removeAll()
         for task in actionDeadlines.values { task.cancel() }; actionDeadlines.removeAll()
         for action in Array(actions.values) { finish(action, succeeded: false) }
+        completedActions.removeAll()
         failPendingAnswer()
         await stopMedia()
         if let call = currentCall { reportEnd(call, reason: .remoteEnded) }
         // Credential teardown follows close(). A request already in flight is scoped to this
         // old call ID; a cancelled create/accept compensates once its server outcome arrives.
         if let call = currentCall, call.isActive, call.ownsMedia(userID: repository.userID, clientID: clientID) {
-            let operation = Task { [weak self] in await self?.compensate(call) }
+            // The transport may ignore cancellation and outlive the coordinator's close deadline.
+            let operation = Task { [repository, clientID] in
+                await Self.compensate(call, repository: repository, clientID: clientID)
+            }
             await withCheckedContinuation { continuation in
                 let completion = CallCloseCompletion(continuation)
-                Task { await operation.value; completion.finish() }
-                Task { [sleep] in
+                let deadline = Task { [sleep] in
                     try? await sleep(2)
+                    guard !Task.isCancelled else { return }
                     operation.cancel(); completion.finish()
                 }
+                Task { await operation.value; deadline.cancel(); completion.finish() }
             }
         }
     }
