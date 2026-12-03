@@ -170,9 +170,16 @@ import MeetSpaceMedia
     func invalidate() {
         guard !invalidated else { return }; invalidated = true
         for value in pending.values where !value.action.isComplete && value.value.deadline > Date() { value.action.fail() }
-        pending.removeAll(); descriptors.removeAll(); outgoing.removeAll()
-        CallAudioSessionBridge.reset()
+        resetCallState()
         provider.invalidate(); hub.finish()
+    }
+
+    /// Освобождает данные звонков и аудиосессию при сбросе или остановке провайдера.
+    private func resetCallState() {
+        pending.removeAll()
+        descriptors.removeAll()
+        outgoing.removeAll()
+        CallAudioSessionBridge.reset()
     }
 
     /// Проверяет допустимость отображаемого имени перед регистрацией звонка.
@@ -208,8 +215,9 @@ extension NativeSystemCalling: CXProviderDelegate {
     /// - Parameter provider: Провайдер CallKit, сообщивший о сбросе.
     nonisolated func providerDidReset(_ provider: CXProvider) {
         MainActor.assumeIsolated {
-            pending.removeAll(); descriptors.removeAll(); outgoing.removeAll()
-            CallAudioSessionBridge.reset(); hub.yield(.audioActivationChanged(false)); hub.yield(.reset)
+            resetCallState()
+            hub.yield(.audioActivationChanged(false))
+            hub.yield(.reset)
         }
     }
     /// Передаёт координатору запрос CallKit на исходящий звонок.

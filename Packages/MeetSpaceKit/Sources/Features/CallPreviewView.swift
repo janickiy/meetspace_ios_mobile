@@ -132,7 +132,7 @@ struct MeetingCameraPreview: View {
             if let photo {
                 ProfileAvatar(name: name, size: size, photo: photo)
             } else {
-                Text(callInitials(name)).font(MSTheme.font(wide ? 30 : 25, weight: .semibold))
+                Text(nameInitials(name)).font(MSTheme.font(wide ? 30 : 25, weight: .semibold))
                     .lineLimit(1).minimumScaleFactor(0.6).foregroundStyle(Color(red: 77 / 255, green: 113 / 255, blue: 197 / 255))
                     .frame(width: size, height: size)
                     .background(Color(red: 223 / 255, green: 232 / 255, blue: 1), in: Circle())

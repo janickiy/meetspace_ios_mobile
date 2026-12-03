@@ -10,7 +10,6 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
     private var connection: BroadcastUploadConnection?
     private var converter: ScreenFrameConverter?
     private var configuration = ScreenBroadcastConfiguration()
-    private var active = false
     private var paused = false
     private var finished = false
     private var lastTimestamp: Int64 = -1
@@ -29,7 +28,7 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
                 guard !finished else { return false }
                 connection = channel; configuration = limits
                 converter = ScreenFrameConverter(maxWidth: limits.maxWidth, maxHeight: limits.maxHeight)
-                active = true; return true
+                return true
             }
             guard installed else { channel.finish(reason: .user); return }
             let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .global(qos: .userInitiated))
@@ -49,7 +48,7 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
         do {
             let work: (BroadcastUploadConnection, ScreenBroadcastFrame)? = try autoreleasepool {
                 try state.withLock {
-                    guard active, !paused, !finished, let connection, let sessionID = connection.sessionID,
+                    guard !paused, !finished, let connection, let sessionID = connection.sessionID,
                           let converter, let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return nil }
                     let timestamp = CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(sampleBuffer), timescale: 1_000_000_000, method: .default)
                     guard timestamp.isValid, timestamp.isNumeric, timestamp.value >= 0 else { throw ScreenFrameConversionError.invalidBuffer }
@@ -88,7 +87,7 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
     @discardableResult private func cleanup(_ reason: ScreenBroadcastStopReason) -> Bool {
         let result = state.withLock { () -> (Bool, BroadcastUploadConnection?) in
             guard !finished else { return (false, nil) }
-            finished = true; active = false; memoryPressure?.cancel(); memoryPressure = nil
+            finished = true; memoryPressure?.cancel(); memoryPressure = nil
             converter?.releaseBuffers(); converter = nil
             let current = connection; connection = nil; return (true, current)
         }

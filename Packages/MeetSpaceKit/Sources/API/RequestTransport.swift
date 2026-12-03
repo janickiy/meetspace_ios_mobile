@@ -32,11 +32,8 @@ public extension RequestTransport {
     func cancelAll() async {}
 }
 
-private final class TransferDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-    let progress: TransferProgress?
-    /// Настраивает передачу прогресса из событий URLSession.
-    /// - Parameter progress: Обработчик доли переданных данных от 0 до 1.
-    init(progress: TransferProgress?) { self.progress = progress }
+/// Общая политика для проверки версии сервера, запросов API и скачивания записей.
+final class RejectRedirectsDelegate: NSObject, URLSessionTaskDelegate, Sendable {
     /// Запрещает переход по HTTP-перенаправлению.
     /// - Parameters:
     ///   - session: Сетевая сессия, которой принадлежит задача.
@@ -47,19 +44,6 @@ private final class TransferDelegate: NSObject, URLSessionTaskDelegate, Sendable
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping @Sendable (URLRequest?) -> Void) { completionHandler(nil) }
-    /// Передаёт обработчику долю отправленного тела запроса.
-    /// - Parameters:
-    ///   - session: Сетевая сессия, которой принадлежит задача.
-    ///   - task: Сетевая задача, для которой получено событие.
-    ///   - bytesSent: Число байтов, отправленных с предыдущего уведомления о прогрессе.
-    ///   - totalBytesSent: Суммарное число уже отправленных байтов.
-    ///   - totalBytesExpectedToSend: Ожидаемый полный размер тела запроса в байтах.
-    func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
-                    totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
-        if totalBytesExpectedToSend > 0 {
-            progress?(min(1, Double(totalBytesSent) / Double(totalBytesExpectedToSend)))
-        }
-    }
 }
 
 /// Separate ephemeral sessions per client. Cookies and credentials are never managed by URLSession.
@@ -76,7 +60,7 @@ public final class URLSessionRequestTransport: RequestTransport, Sendable {
         configuration.httpCookieStorage = nil; configuration.httpShouldSetCookies = false
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 30; configuration.timeoutIntervalForResource = 90
-        session = URLSession(configuration: configuration, delegate: TransferDelegate(progress: nil), delegateQueue: nil)
+        session = URLSession(configuration: configuration, delegate: RejectRedirectsDelegate(), delegateQueue: nil)
     }
     /// Останавливает сетевую сессию при освобождении транспорта.
     deinit { session.invalidateAndCancel(); uploads.cancelAll() }
@@ -94,7 +78,7 @@ public final class URLSessionRequestTransport: RequestTransport, Sendable {
     ///   - progress: Обработчик доли переданных данных от 0 до 1.
     public func send(_ request: URLRequest, limit: Int = 2_097_152, uploadFile: URL? = nil,
                      progress: TransferProgress? = nil) async throws -> NetworkResponse {
-        guard request.url?.scheme == "https", request.url?.user == nil, request.url?.password == nil else { throw APIError.tls }
+        guard let url = request.url, SecureEndpointScheme.https.allows(url) else { throw APIError.tls }
         guard limit >= 0 else { throw APIError.invalidResponse }
         try Task.checkCancellation()
         do {
@@ -163,6 +147,19 @@ public enum EndpointURL {
     }
 }
 
+/// Преобразует UUID в строку нижнего регистра для пути или тела запроса API.
+/// - Parameter id: Идентификатор ресурса или клиента.
+func sid(_ id: UUID) -> String { id.uuidString.lowercased() }
+
+/// Проверяет границы страницы и формирует параметры пагинации.
+/// - Parameters:
+///   - limit: Максимальное число записей на странице.
+///   - offset: Число элементов, пропускаемых в начале выборки.
+func offsetPagination(limit: Int, offset: Int) throws -> [URLQueryItem] {
+    guard (1...100).contains(limit), (0...1_000_000).contains(offset) else { throw ClientError.invalidInput }
+    return [URLQueryItem(name: "limit", value: String(limit)), URLQueryItem(name: "offset", value: String(offset))]
+}
+
 func requireSuccess(_ response: NetworkResponse) throws {
     guard (200...299).contains(response.status) else { throw APIError.httpStatus(response.status) }
 }
@@ -175,4 +172,3 @@ func decodeJSON<T: Decodable>(_ type: T.Type, from response: NetworkResponse) th
 struct ItemResponse<T: Decodable>: Decodable { let item: T }
 struct ItemsResponse<T: Decodable>: Decodable { let items: [T] }
 struct UserResponse: Decodable { let user: AccountUser }
-struct EmptyBody: Encodable {}

@@ -45,7 +45,7 @@ public struct ConferenceRepository: Sendable {
     ///   - limit: Максимальное число записей на странице.
     ///   - offset: Число элементов, пропускаемых в начале выборки.
     public func list(limit: Int = 50, offset: Int = 0) async throws -> [Conference] {
-        try decodeJSON(ItemsResponse<Conference>.self, from: await perform("GET", ["conferences"], pagination(limit, offset), nil)).items
+        try decodeJSON(ItemsResponse<Conference>.self, from: await perform("GET", ["conferences"], offsetPagination(limit: limit, offset: offset), nil)).items
     }
     /// Создаёт конференцию с заданным расписанием и режимом зала ожидания.
     /// - Parameters:
@@ -127,7 +127,7 @@ public struct ConferenceRepository: Sendable {
     ///   - limit: Максимальное число записей на странице.
     ///   - offset: Число элементов, пропускаемых в начале выборки.
     public func participants(_ id: UUID, limit: Int = 100, offset: Int = 0) async throws -> [ConferenceParticipant] {
-        let items = try decodeJSON(ItemsResponse<ConferenceParticipant>.self, from: await perform("GET", scope(id) + ["participants"], pagination(limit, offset), nil)).items
+        let items = try decodeJSON(ItemsResponse<ConferenceParticipant>.self, from: await perform("GET", scope(id) + ["participants"], offsetPagination(limit: limit, offset: offset), nil)).items
         guard items.allSatisfy({ $0.conferenceId == id }) else { throw ClientError.scopeMismatch }
         return items
     }
@@ -249,20 +249,9 @@ public struct ConferenceRepository: Sendable {
         return try decodeJSON(ItemResponse<ReadState>.self, from: await perform("PUT", scope(id) + ["chat", "read"], [], WireJSON.encoder().encode(Body(messageId: sid(messageID))))).item
     }
     private var empty: Data { Data("{}".utf8) }
-    /// Преобразует UUID в строку нижнего регистра для API.
-    /// - Parameter id: Идентификатор сущности для включения в путь или тело запроса.
-    private func sid(_ id: UUID) -> String { id.uuidString.lowercased() }
     /// Формирует сегменты пути API для выбранной конференции.
     /// - Parameter id: Идентификатор конференции, к которой относится запрос.
     private func scope(_ id: UUID) -> [String] { ["conferences", sid(id)] }
-    /// Проверяет границы страницы и формирует параметры пагинации.
-    /// - Parameters:
-    ///   - limit: Максимальное число записей на странице.
-    ///   - offset: Число элементов, пропускаемых в начале выборки.
-    private func pagination(_ limit: Int, _ offset: Int) throws -> [URLQueryItem] {
-        guard (1...100).contains(limit), (0...1_000_000).contains(offset) else { throw ClientError.invalidInput }
-        return [URLQueryItem(name: "limit", value: String(limit)), URLQueryItem(name: "offset", value: String(offset))]
-    }
     /// Извлекает встречу из ответа и сверяет её идентификатор с запросом.
     /// - Parameters:
     ///   - id: Идентификатор конференции, к которой относится запрос.

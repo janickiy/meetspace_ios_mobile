@@ -100,16 +100,14 @@ private final class RTCReference<Value>: @unchecked Sendable {
 
     /// Добавляет RTP-трансивер и настраивает для него Opus или VP8 в зависимости от типа медиа.
     /// - Parameters:
-    ///   - track: Локальная дорожка для привязки при создании, если имеется.
     ///   - type: Вид медиа: звук или видео.
     ///   - direction: Начальное направление приёма и передачи RTP.
-    private func transceiver(track: RTCMediaStreamTrack? = nil, type: RTCRtpMediaType,
+    private func transceiver(type: RTCRtpMediaType,
                              direction: RTCRtpTransceiverDirection) throws -> RTCRtpTransceiver {
         let options = RTCRtpTransceiverInit(); options.direction = direction; options.streamIds = [streamID]
-        let value: RTCRtpTransceiver?
-        if let track { value = connection?.addTransceiver(with: track, init: options) }
-        else { value = connection?.addTransceiver(of: type, init: options) }
-        guard let value else { throw ConferenceMediaError.negotiation }
+        guard let value = connection?.addTransceiver(of: type, init: options) else {
+            throw ConferenceMediaError.negotiation
+        }
         let kind = type == .audio ? "audio" : "video"
         let expected = type == .audio ? "opus" : "vp8"
         let supported = factory.rtpSenderCapabilities(forKind: kind).codecs.filter { $0.name.lowercased() == expected }

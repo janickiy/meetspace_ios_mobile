@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Testing
 import MeetSpaceCore
 import MeetSpaceAPI
@@ -64,6 +65,15 @@ private func stage07IdentityUser(name: String) throws -> AccountUser {
     #expect(try await firstClient.currentUser() == firstSettings.profile)
     #expect(await transport.requests.filter { $0.url?.path == "/api/v1/auth/refresh" }.count == 1)
 
+    let activeWorkspace = try #require(identity.messaging)
+    let currentUserRequests = await transport.requests.filter { $0.url?.path == "/api/v1/auth/me" }.count
+    identity.addingAccount = true
+    await identity.switchAccount(first)
+    #expect(!identity.addingAccount && identity.messaging === activeWorkspace && activeWorkspace.active)
+    await identity.restore()
+    #expect(identity.messaging === activeWorkspace)
+    #expect(await transport.requests.filter { $0.url?.path == "/api/v1/auth/me" }.count == currentUserRequests)
+
     await identity.switchAccount(second)
     #expect(identity.error == nil && identity.messaging?.account.id == second.id)
     let secondSettings = try #require(identity.settings)
@@ -76,6 +86,71 @@ private func stage07IdentityUser(name: String) throws -> AccountUser {
     #expect(stored.accounts.first(where: { $0.id == first.id })?.user.displayName == "Новое имя первого")
     #expect(stored.accounts.first(where: { $0.id == second.id })?.user.displayName == "Новое имя второго")
     await identity.logout(second); await identity.logout(first)
+}
+
+@Test(arguments: [false, true])
+@MainActor func stage07AccountCleanupRemovesOnlySelectedRecordingCache(confirmedDeletion: Bool) async throws {
+    let id = UUID()
+    let target = try Fixture.account(id, server: ServerOrigin("https://cleanup-target.fixture"))
+    let retained = try Fixture.account(id, server: ServerOrigin("https://cleanup-retained.fixture"))
+    let secrets = TestSecrets()
+    let accounts = MemoryAccountIndexStore()
+    let pushStore = MemoryPushRegistrationStore()
+    let credentials = try WireJSON.encoder().encode(Fixture.credentials())
+    await secrets.write(credentials, for: target.key)
+    await secrets.write(credentials, for: retained.key)
+    try await accounts.save(AccountIndex(accounts: [target, retained], activeID: confirmedDeletion ? target.id : retained.id))
+    let transport = RoutedTransport { request, _ in
+        if request.url?.path == "/api/v1/auth/me" {
+            return try Fixture.response(["user": Fixture.user(id)])
+        }
+        if request.url?.path == "/api/v1/auth/logout" { return NetworkResponse(status: 200) }
+        throw APIError.offline
+    }
+    let identity = IdentityModel(dependencies: AppDependencies(
+        serverProbe: Stage07IdentityProbe(), configuration: Stage07IdentityPreferences(), credentials: secrets,
+        accounts: accounts, transport: { transport }, sockets: Stage07IdentitySockets(), pushStore: pushStore))
+    if confirmedDeletion {
+        try await pushStore.recordDeletionConfirmation(PushAccountDeletionConfirmation(origin: target.server, userID: id))
+    } else {
+        await identity.restore()
+        #expect(identity.messaging?.account.id == retained.id)
+    }
+
+    // Simulate ordinary cache files left behind by a previous process for two account scopes.
+    let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("MeetSpaceRecordings", isDirectory: true)
+    func directory(_ account: AccountRecord) -> URL {
+        let scope = SHA256.hash(data: Data(account.id.utf8)).map { String(format: "%02x", $0) }.joined()
+        return base.appendingPathComponent(scope, isDirectory: true)
+    }
+    let targetCache = directory(target)
+    let retainedCache = directory(retained)
+    defer {
+        try? FileManager.default.removeItem(at: targetCache)
+        try? FileManager.default.removeItem(at: retainedCache)
+    }
+    for cache in [targetCache, retainedCache] {
+        let folder = cache.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("recording fixture".utf8).write(to: folder.appendingPathComponent("sample.mp4"))
+    }
+
+    if confirmedDeletion { await identity.restore() }
+    else { await identity.logout(target) }
+
+    #expect(!FileManager.default.fileExists(atPath: targetCache.path))
+    #expect(FileManager.default.fileExists(atPath: retainedCache.path))
+    #expect(await secrets.read(target.key) == nil)
+    #expect(await secrets.read(retained.key) == credentials)
+    #expect(identity.index.accounts.map(\.id) == [retained.id])
+    if confirmedDeletion {
+        #expect(identity.messaging == nil)
+        #expect(await transport.requests.isEmpty)
+    } else {
+        #expect(identity.messaging?.account.id == retained.id && identity.error == nil)
+        await identity.logout(retained)
+    }
 }
 
 @Test @MainActor func stage07SettingsInitialProfileRejectsAnotherUser() throws {

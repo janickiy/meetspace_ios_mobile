@@ -36,6 +36,7 @@ import MeetSpaceDesignSystem
     private(set) var error: String?
     var more: Bool { cursor != nil }
     private var repository: WorkspaceNotificationRepository?
+    private var scopedClient: AuthenticatedClient?
     private var cursor: String?
     private var seenCursors: Set<String> = []
     private var demoLoaded = false
@@ -46,7 +47,7 @@ import MeetSpaceDesignSystem
     ///   - demo: Использовать демонстрационные уведомления.
     func refresh(using client: AuthenticatedClient?, demo: Bool) async {
         if demo {
-            guard !demoLoaded else { return }
+            guard !demoLoaded, scopedClient == nil else { return }
             demoLoaded = true
             events = [
                 Event(id: UUID(), kind: "conference.soon", detail: "Дизайн-синхронизация · начало в 10:00", time: "10 минут назад", recent: true, isRead: false, route: .meetingDetails(1)),
@@ -56,9 +57,23 @@ import MeetSpaceDesignSystem
             ]
             unread = events.filter { !$0.isRead }.count
         } else if let client {
-            repository = WorkspaceNotificationRepository(client: client)
+            guard !demoLoaded, scopedClient == nil || scopedClient === client else { return }
+            if scopedClient == nil {
+                scopedClient = client
+                repository = WorkspaceNotificationRepository(client: client)
+            }
             await load(more: false)
         }
+    }
+
+    /// Проверяет, принадлежит ли лента текущей сессии рабочего пространства.
+    /// - Parameters:
+    ///   - client: Текущий авторизованный клиент или nil для деморежима.
+    ///   - demo: Признак открытого деморежима.
+    func ownsSession(_ client: AuthenticatedClient?, demo: Bool) -> Bool {
+        if demo { return demoLoaded && client == nil }
+        guard let scopedClient else { return false }
+        return scopedClient === client
     }
 
     /// Загружает первую или следующую страницу уведомлений.
@@ -204,6 +219,10 @@ struct WorkspaceInboxView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @AccessibilityFocusState private var closeFocused: Bool
     private var visible: [WorkspaceInbox.Event] { inbox.events.filter { !onlyUnread || !$0.isRead } }
+    private var isCurrentSession: Bool {
+        app.showingWorkspaceNotifications && !app.identity.busy
+            && inbox.ownsSession(app.identity.messaging?.client, demo: app.isDemo)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -322,7 +341,7 @@ struct WorkspaceInboxView: View {
     private func eventButton(_ event: WorkspaceInbox.Event) -> some View {
         Button {
             Task {
-                guard await inbox.read(event), let route = event.route, app.showingWorkspaceNotifications else { return }
+                guard isCurrentSession, await inbox.read(event), isCurrentSession, let route = event.route else { return }
                 navigate(route)
             }
         } label: {

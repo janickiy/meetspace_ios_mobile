@@ -65,7 +65,7 @@ import Foundation
         let id = UUID(); Self.owner = id; sessionID = id
         let output = frameContinuation
         let next = BroadcastHostChannel(directory: directory, configuration: configuration, sessionID: id,
-            event: { [weak self] event in Task { @MainActor [weak self] in self?.receive(event, lease: id) } },
+            event: { [weak self] event in Task { @MainActor [weak self] in await self?.receive(event, lease: id) } },
             frame: { frame in output.yield(frame) })
         channel = next
         do {
@@ -87,30 +87,35 @@ import Foundation
         }
     }
     /// Дожидается остановки канала и освобождает текущий сеанс демонстрации.
-    public func stop() async {
+    public func stop() async { await stop(reason: .user) }
+
+    /// Освобождает канал и однократно сообщает о завершении сеанса.
+    /// - Parameter reason: Причина остановки со стороны приложения или расширения.
+    private func stop(reason: ScreenBroadcastStopReason) async {
         if let stopping { await stopping.value; return }
         guard let id = sessionID else { return }
         sessionID = nil; heartbeat?.cancel(); heartbeat = nil
         let previous = channel; channel = nil
-        let task = Task { @MainActor in
+        let task = Task { @MainActor [weak self] in
             await previous?.stop()
             if Self.owner == id { Self.owner = nil }
+            // A new prepare may resume first among the waiters on this task.
+            self?.stopping = nil
+            self?.eventContinuation.yield(.stopped(id, reason))
         }
-        stopping = task; await task.value; stopping = nil
-        eventContinuation.yield(.stopped(id, .user))
+        stopping = task
+        await task.value
     }
     /// Принимает событие своего сеанса и освобождает ресурсы при его завершении.
     /// - Parameters:
     ///   - event: Событие жизненного цикла канала.
     ///   - lease: Идентификатор сеанса, создавшего обработчик.
-    private func receive(_ event: ScreenBroadcastEvent, lease: UUID) {
+    private func receive(_ event: ScreenBroadcastEvent, lease: UUID) async {
         guard sessionID == lease else { return }
-        eventContinuation.yield(event)
-        if case .stopped = event {
-            Task { [weak self] in
-                guard let self, self.sessionID == lease else { return }
-                await self.stop()
-            }
+        if case .stopped(_, let reason) = event {
+            await stop(reason: reason)
+        } else {
+            eventContinuation.yield(event)
         }
     }
 }

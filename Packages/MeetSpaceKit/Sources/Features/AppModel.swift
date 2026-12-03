@@ -96,6 +96,7 @@ public struct AppDependencies: Sendable {
     public private(set) var probeState: LoadState = .empty
     public private(set) var checkedServer: ServerOrigin?
     private(set) var connectionPrefill: ServerOrigin?
+    private(set) var formAfterConnection: Onboarding = .login
     var authenticationServer: ServerOrigin? {
         identity.addingAccount ? checkedServer : configuration.server
     }
@@ -144,10 +145,17 @@ public struct AppDependencies: Sendable {
     public func show(_ screen: Onboarding, server: ServerOrigin? = nil) {
         guard !identity.busy else { return }
         if screen == .connect {
-            connectionPrefill = server ?? configuration.server
-            addressChanged()
-        } else { cancelProbe() }
-        onboarding = screen
+            formAfterConnection = onboarding == .register ? .register : .login
+        } else if (screen == .login || screen == .register) && authenticationServer == nil {
+            formAfterConnection = screen
+        } else {
+            cancelProbe()
+            onboarding = screen
+            return
+        }
+        connectionPrefill = server ?? configuration.server
+        addressChanged()
+        onboarding = .connect
     }
     /// Отменяет проверку сервера и возвращает пользователя к форме входа.
     public func sessionEnded() { cancelProbe(); onboarding = .login }
@@ -242,17 +250,17 @@ public struct AppDependencies: Sendable {
         }
     }
 
-    /// Открывает форму входа для проверенного сервера и при необходимости сохраняет его адрес.
+    /// После проверки сервера возвращает к выбранной форме входа или регистрации.
     public func continueToLogin() async {
         guard probeState == .content, let server = checkedServer else { return }
         // Sign in with a separate account before changing the active workspace's origin.
-        if identity.addingAccount { show(.login); return }
+        if identity.addingAccount { show(formAfterConnection); return }
         let generation = probeGeneration
         var next = configuration; next.server = server
         do {
             try await dependencies.configuration.save(next)
             guard probeGeneration == generation else { return }
-            configuration = next; show(.login)
+            configuration = next; show(formAfterConnection)
         } catch {
             guard probeGeneration == generation else { return }
             connectionError = .storage; probeState = .failed

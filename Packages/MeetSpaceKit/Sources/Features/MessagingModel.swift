@@ -42,15 +42,18 @@ public struct DownloadState: Identifiable {
     public private(set) var historyCursor: String?
     public private(set) var historyLoadingMore = false
     public private(set) var searchResults: [ChatMessage] = []
-    public private(set) var searchCursor: String?
+    private var searchPage: (query: String, cursor: String)?
+    public var searchCursor: String? { searchPage?.cursor }
     public private(set) var searching = false
     public private(set) var hiddenMessageIDs: Set<UUID> = []
+    private var hiddenThreadPreview = ""
     public private(set) var selectedMessageIDs: Set<UUID> = []
     public private(set) var selectingMessages = false
     public private(set) var hidingMessages = false
     public private(set) var forwarding = false
     public private(set) var realtimeState: RealtimeState = .disconnected
     public private(set) var pending: [PendingMessage] = []
+    private(set) var lastSubmittedDraftID: UUID?
     public private(set) var uploads: [UploadState] = []
     public private(set) var downloads: [UUID: DownloadState] = [:]
     public var error: String?
@@ -75,6 +78,7 @@ public struct DownloadState: Identifiable {
     @ObservationIgnored private var readTask: Task<Void, Never>?
     @ObservationIgnored private var listEpoch = UUID()
     @ObservationIgnored private var historyEpoch = UUID()
+    @ObservationIgnored private var selectedConversationID: UUID?
     @ObservationIgnored private var selectionEpoch = UUID()
     @ObservationIgnored private var searchEpoch = UUID()
     @ObservationIgnored private var editEpoch = UUID()
@@ -147,16 +151,17 @@ public struct DownloadState: Identifiable {
     public func close() async {
         guard active else { return }
         notificationAudio.stop()
-        active = false; visible = false; cancelMessageSelection()
-        listEpoch = UUID(); historyEpoch = UUID(); searchEpoch = UUID()
-        selectionEpoch = UUID()
+        active = false; visible = false
+        releaseThreadResources()
+        listEpoch = UUID()
+        selectedConversationID = nil; selectionEpoch = UUID()
         let running = Array(tasks.values)
         for task in running { task.cancel() }
-        listTask?.cancel(); readTask?.cancel(); realtimeTask?.cancel()
+        listTask?.cancel(); realtimeTask?.cancel()
         await realtime.finish(); await repository.cancelDownloads()
         for task in running { await task.value }
-        tasks = [:]; pending = []; uploads = []; downloads = [:]
-        conversations = []; conversation = nil; timeline = MessageTimeline(); text = ""; reply = nil; editing = nil
+        tasks = [:]; pending = []; uploads = []
+        conversations = []; conversation = nil; text = ""; reply = nil; editing = nil
         do { try await files.clear() } catch { self.error = userMessage(error) }
     }
 
@@ -192,33 +197,55 @@ public struct DownloadState: Identifiable {
     /// Открывает переписку и загружает её историю.
     /// - Parameter id: Идентификатор беседы.
     public func open(_ id: UUID) async {
-        guard active else { return }
+        guard active, !Task.isCancelled else { return }
+        visible = true
         selectionEpoch = UUID(); let epoch = selectionEpoch
-        if conversation?.id != id {
-            cancelMessageSelection()
+        if selectedConversationID != id {
+            releaseThreadResources()
+            selectedConversationID = id
+            conversation = conversations.first { $0.id == id }
             await clearComposer()
             guard active, selectionEpoch == epoch else { return }
-            conversation = conversations.first { $0.id == id }
-            timeline = MessageTimeline(); searchResults = []; searchCursor = nil
         }
-        visible = true
         await reloadHistory(id)
     }
-    /// Снимает признак видимой переписки и отменяет отложенную отметку о прочтении.
+    /// Освобождает данные экрана и сохраняет черновик до выбора другой беседы.
     /// - Parameter id: Идентификатор закрываемой беседы.
     public func hide(_ id: UUID) {
-        guard conversation?.id == id else { return }
-        visible = false; readTask?.cancel()
+        guard visible, selectedConversationID == id else { return }
+        visible = false
+        // Для превью локально скрытого сообщения достаточно текста предыдущего.
+        let previous = hiddenMessageIDs.isEmpty ? "" : previousMessagePreview
+        releaseThreadResources()
+        hiddenThreadPreview = previous
+    }
+
+    /// Отменяет чтение и скачивание, освобождает историю, результаты поиска и временные файлы диалога.
+    private func releaseThreadResources() {
+        historyEpoch = UUID(); searchEpoch = UUID()
+        readTask?.cancel(); readTask = nil
+        cancelMessageSelection()
+        historyState = .loading; historyCursor = nil; historyLoadingMore = false
+        timeline = MessageTimeline(); hiddenThreadPreview = ""; lastSubmittedDraftID = nil
+        searchResults = []; searchPage = nil; searching = false
+        for id in downloads.keys { tasks[id]?.cancel() }
+        let urls = downloads.values.compactMap(\.url)
+        downloads = [:]
+        if !urls.isEmpty {
+            Task { [files] in
+                for url in urls { await files.remove(url) }
+            }
+        }
     }
 
     /// Заново запрашивает сведения о беседе и первую страницу её истории.
     /// - Parameter id: Идентификатор беседы.
     public func reloadHistory(_ id: UUID) async {
-        guard active else { return }
+        guard active, visible, selectedConversationID == id else { return }
         historyEpoch = UUID(); let epoch = historyEpoch
         historyState = .loading; historyCursor = nil; historyLoadingMore = false
         // Reset BEFORE the request; events received during the fetch are merged by version.
-        timeline = MessageTimeline()
+        timeline = MessageTimeline(); hiddenThreadPreview = ""
         do {
             try await loadHiddenMessages()
             guard active, historyEpoch == epoch else { return }
@@ -229,7 +256,6 @@ public struct DownloadState: Identifiable {
             try Task.checkCancellation()
             guard active, historyEpoch == epoch, conversation?.id == id else { return }
             merge(page.items, in: id); historyCursor = nonempty(page.nextCursor)
-            pruneMessageSelection()
             historyState = timeline.messages.isEmpty ? .empty : .content
             markVisibleRead()
         } catch is CancellationError { }
@@ -238,6 +264,7 @@ public struct DownloadState: Identifiable {
             historyState = error as? APIError == .offline ? .offline : .failed
             if case APIError.httpStatus(let status) = error, status == 403 || status == 404 {
                 timeline = MessageTimeline(); conversation = nil; await clearComposer()
+                guard active, historyEpoch == epoch else { return }
             }
             self.error = userMessage(error)
         }
@@ -260,9 +287,11 @@ public struct DownloadState: Identifiable {
     ///   - query: Текст запроса.
     ///   - more: Продолжить с курсора предыдущей страницы.
     public func searchMessages(_ query: String, more: Bool = false) async {
-        guard active, let id = conversation?.id else { return }
+        guard active, visible, !Task.isCancelled, let id = conversation?.id else { return }
+        // Поле ввода может уже измениться, пока отложенный поиск ещё не запущен.
+        if more { guard !searching, searchPage?.query == query else { return } }
         searchEpoch = UUID(); let epoch = searchEpoch
-        if !more { searchResults = []; searchCursor = nil }
+        if !more { searchResults = []; searchPage = nil }
         guard query.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count >= 2 else { searching = false; return }
         searching = true
         defer { if searchEpoch == epoch { searching = false } }
@@ -272,7 +301,8 @@ public struct DownloadState: Identifiable {
             guard active, conversation?.id == id, searchEpoch == epoch else { return }
             var results = MessageTimeline()
             results.merge(searchResults + page.items, conversation: id)
-            searchResults = results.messages.filter { !hiddenMessageIDs.contains($0.id) }; searchCursor = nonempty(page.nextCursor)
+            searchResults = results.messages.filter { !hiddenMessageIDs.contains($0.id) }
+            searchPage = nonempty(page.nextCursor).map { (query, $0) }
         } catch is CancellationError { }
         catch { if active, searchEpoch == epoch { self.error = userMessage(error) } }
     }
@@ -296,13 +326,18 @@ public struct DownloadState: Identifiable {
                         let updated = try await model.repository.edit(id, message: message.id, text: value)
                         guard model.active, model.conversation?.id == id else { return }
                         model.merge([updated], in: id)
-                        if model.editing?.id == message.id && model.text == value { model.text = ""; model.editing = nil }
-                    } catch { if model.active { model.error = userMessage(error) } }
+                        if model.editEpoch == epoch, model.editing?.id == message.id, model.text == value {
+                            model.text = ""; model.editing = nil
+                        }
+                    } catch {
+                        if model.active, model.visible, model.editEpoch == epoch { model.error = userMessage(error) }
+                    }
                 }
                 return
             }
             let draft = try MessageDraft(text: text, replyTo: reply?.id, attachmentIds: uploads.compactMap { $0.attachment?.id })
             pending.append(PendingMessage(conversation: id, draft: draft))
+            lastSubmittedDraftID = draft.id
             text = ""; reply = nil
             let sentFiles = uploads; uploads = []
             for upload in sentFiles { Task { await files.remove(upload.file.url) } }
@@ -313,6 +348,7 @@ public struct DownloadState: Identifiable {
     /// - Parameter id: Идентификатор черновика в очереди.
     public func retry(_ id: UUID) {
         guard active, tasks[id] == nil, let item = pending.first(where: { $0.id == id }) else { return }
+        let epoch = selectionEpoch
         if let position = pending.firstIndex(where: { $0.id == id }) { pending[position].failed = false }
         run(id) { model in
             do {
@@ -324,24 +360,39 @@ public struct DownloadState: Identifiable {
             } catch {
                 guard model.active, let index = model.pending.firstIndex(where: { $0.id == id }) else { return }
                 model.pending[index].failed = true
-                model.error = userMessage(error)
+                model.showActionError(error, in: item.conversation, epoch: epoch)
             }
         }
+    }
+    /// Показывает ошибку только в том сеансе просмотра, где запустили действие.
+    /// - Parameters:
+    ///   - error: Ошибка запроса.
+    ///   - id: Исходная беседа.
+    ///   - epoch: Идентификатор открытия беседы перед запросом.
+    private func showActionError(_ error: Error, in id: UUID, epoch: UUID) {
+        guard active, visible, !Task.isCancelled, selectionEpoch == epoch, conversation?.id == id else { return }
+        self.error = userMessage(error)
     }
     /// Удаляет своё сообщение и обновляет историю и поиск.
     /// - Parameter message: Сообщение из открытой беседы.
     public func delete(_ message: ChatMessage) async {
         guard active, message.senderId == account.user.id, message.isActionable,
               let id = conversation?.id, message.conversationId == id, !hiddenMessageIDs.contains(message.id) else { return }
+        let epoch = selectionEpoch
         do {
             let deleted = try await repository.delete(id, message: message.id)
             guard active, conversation?.id == id else { return }
             merge([deleted], in: id); updateSearch([deleted]); scheduleListRefresh()
-        } catch { if active { self.error = userMessage(error) } }
+        } catch { showActionError(error, in: id, epoch: epoch) }
     }
 
     public var selectableMessages: [ChatMessage] { timeline.messages.filter { $0.isActionable && !hiddenMessageIDs.contains($0.id) } }
-    public var selectedMessages: [ChatMessage] { selectableMessages.filter { selectedMessageIDs.contains($0.id) } }
+    public var selectedMessages: [ChatMessage] {
+        guard !selectedMessageIDs.isEmpty else { return [] }
+        return timeline.messages.filter {
+            selectedMessageIDs.contains($0.id) && $0.isActionable && !hiddenMessageIDs.contains($0.id)
+        }
+    }
     /// Включает режим группового выбора в переписке.
     /// - Parameter message: Первое сообщение для выделения или `nil` для пустого выбора.
     public func beginMessageSelection(_ message: ChatMessage? = nil) {
@@ -396,7 +447,12 @@ public struct DownloadState: Identifiable {
     /// - Parameter item: Беседа в списке чатов.
     public func conversationPreview(_ item: Conversation) -> String {
         guard let last = item.lastMessageID, hiddenMessageIDs.contains(last) else { return item.preview }
-        guard item.id == conversation?.id, let previous = timeline.messages.last else { return "" }
+        guard item.id == conversation?.id else { return "" }
+        return visible ? previousMessagePreview : hiddenThreadPreview
+    }
+
+    private var previousMessagePreview: String {
+        guard let previous = timeline.messages.last else { return "" }
         return previous.isDeleted ? "Сообщение удалено" : previous.shareText
     }
     /// Закрепляет или открепляет сообщение открытой беседы.
@@ -404,11 +460,12 @@ public struct DownloadState: Identifiable {
     public func pin(_ message: ChatMessage) async {
         guard active, message.isActionable, let id = conversation?.id, message.conversationId == id,
               !hiddenMessageIDs.contains(message.id) else { return }
+        let epoch = selectionEpoch
         do {
             try await repository.pin(id, message: message.id, pinned: !message.pinned)
             guard active, conversation?.id == id else { return }
             await reloadHistory(id)
-        } catch { if active { self.error = userMessage(error) } }
+        } catch { showActionError(error, in: id, epoch: epoch) }
     }
     /// Пересылает сообщения в выбранную беседу. Форма использует один ключ запроса для всех повторных попыток с этим получателем.
     /// - Parameters:
@@ -469,6 +526,7 @@ public struct DownloadState: Identifiable {
     }
     /// Убирает из выделения сообщения, которые уже нельзя выбрать.
     private func pruneMessageSelection() {
+        guard !selectedMessageIDs.isEmpty else { return }
         selectedMessageIDs.formIntersection(Set(selectableMessages.map(\.id)))
     }
     /// Применяет новые версии сообщений к результатам поиска и убирает скрытые.
@@ -485,17 +543,22 @@ public struct DownloadState: Identifiable {
     /// Копирует вложения в хранилище аккаунта и ставит их на отправку.
     /// - Parameter urls: Локальные адреса выбранных файлов.
     public func importFiles(_ urls: [URL]) async {
-        guard active, let id = conversation?.id, editing == nil else { return }
+        guard active, visible, let id = conversation?.id, editing == nil else { return }
+        let epoch = selectionEpoch
         guard urls.count + uploads.count <= FilePolicy.maximumAttachments else { error = "Можно приложить не больше 5 файлов."; return }
         for url in urls {
             do {
                 let staged = try await files.stage(url)
-                guard active, conversation?.id == id, uploads.count < FilePolicy.maximumAttachments else {
+                guard active, visible, !Task.isCancelled, selectionEpoch == epoch, conversation?.id == id,
+                      editing == nil, uploads.count < FilePolicy.maximumAttachments else {
                     await files.remove(staged.url); return
                 }
                 uploads.append(UploadState(conversation: id, file: staged))
                 retryUpload(staged.id)
-            } catch { if active { self.error = userMessage(error) } }
+            } catch {
+                guard active, visible, !Task.isCancelled, selectionEpoch == epoch else { return }
+                self.error = userMessage(error)
+            }
         }
     }
     /// Запускает загрузку подготовленного вложения и обновляет её прогресс.
@@ -521,14 +584,17 @@ public struct DownloadState: Identifiable {
     /// Отменяет отправку вложения и удаляет подготовленную копию.
     /// - Parameter id: Идентификатор вложения в очереди.
     public func cancelUpload(_ id: UUID) async {
-        tasks[id]?.cancel(); await tasks[id]?.value; tasks[id] = nil
-        if let upload = uploads.first(where: { $0.id == id }) { await files.remove(upload.file.url) }
-        uploads.removeAll { $0.id == id }
+        guard let index = uploads.firstIndex(where: { $0.id == id }) else { return }
+        let upload = uploads.remove(at: index)
+        let task = tasks[id]
+        task?.cancel()
+        await task?.value
+        await files.remove(upload.file.url)
     }
     /// Скачивает вложение текущей беседы во временное хранилище аккаунта.
     /// - Parameter attachment: Метаданные вложения из сообщения.
     public func download(_ attachment: Attachment) {
-        guard active, let conversation = conversation?.id, tasks[attachment.id] == nil else { return }
+        guard active, visible, let conversation = conversation?.id, tasks[attachment.id] == nil else { return }
         let id = attachment.id
         if downloads[id]?.url != nil { return }
         downloads[id] = DownloadState(id: id, filename: attachment.filename)
@@ -585,7 +651,7 @@ public struct DownloadState: Identifiable {
             guard active else { return }
             if conversation?.id == id {
                 cancelMessageSelection()
-                searchEpoch = UUID(); searchResults = []; searchCursor = nil; searching = false
+                searchEpoch = UUID(); searchResults = []; searchPage = nil; searching = false
                 reply = nil; editing = nil
                 await reloadHistory(id)
             }
@@ -605,10 +671,10 @@ public struct DownloadState: Identifiable {
     /// - Parameter id: Идентификатор удалённой или скрытой беседы.
     public func removedConversation(_ id: UUID) async {
         conversations.removeAll { $0.id == id }
-        if conversation?.id == id {
-            cancelMessageSelection()
-            historyEpoch = UUID(); searchEpoch = UUID(); conversation = nil; timeline = MessageTimeline()
-            searchResults = []; historyCursor = nil; await clearComposer()
+        if selectedConversationID == id {
+            selectedConversationID = nil; selectionEpoch = UUID()
+            releaseThreadResources()
+            conversation = nil; await clearComposer()
         }
         pending.removeAll { $0.conversation == id }
         scheduleListRefresh()
@@ -634,7 +700,7 @@ public struct DownloadState: Identifiable {
             }
             if conversation?.id == id { merge([message], in: id); markVisibleRead() }
             if message.senderId == account.user.id { pending.removeAll { $0.id == message.clientRequestId } }
-        } else if let id = event.conversationID, id == conversation?.id,
+        } else if visible, let id = event.conversationID, id == conversation?.id,
                   event.type != "conversation.read.updated" {
             run(UUID()) { await $0.reloadHistory(id) }
         }
@@ -645,6 +711,7 @@ public struct DownloadState: Identifiable {
     ///   - messages: Полученные версии сообщений.
     ///   - id: Идентификатор беседы.
     private func merge(_ messages: [ChatMessage], in id: UUID) {
+        guard visible, selectedConversationID == id else { return }
         timeline.merge(messages.filter { !hiddenMessageIDs.contains($0.id) }, conversation: id)
         updateSearch(messages)
         pruneMessageSelection()
@@ -678,8 +745,10 @@ public struct DownloadState: Identifiable {
         let previous = uploads
         text = ""; reply = nil; editing = nil; uploads = []
         editEpoch = UUID(); savingEdit = false
+        // Одна задержанная передача не должна дать остальным завершить отправку в покинутый чат.
+        for upload in previous { tasks[upload.id]?.cancel() }
         for upload in previous {
-            tasks[upload.id]?.cancel(); await tasks[upload.id]?.value; tasks[upload.id] = nil
+            await tasks[upload.id]?.value
             await files.remove(upload.file.url)
         }
     }

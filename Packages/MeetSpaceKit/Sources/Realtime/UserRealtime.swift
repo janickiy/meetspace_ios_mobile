@@ -13,9 +13,7 @@ public struct UserEvent: Sendable {
     public let readState: ReadState?
     public let call: DirectCall?
     private struct Envelope: Decodable {
-        let version: Int
         let id: UUID
-        let type: String
         let data: Payload
     }
     private struct Payload: Decodable {
@@ -42,16 +40,16 @@ public struct UserEvent: Sendable {
         let envelope = try WireJSON.decoder().decode(Envelope.self, from: bytes)
         // Call events are account-wide and have no conversationId in their envelope.
         // Validate the account and reconcile the authoritative REST state in the coordinator.
-        if envelope.type == "call.updated" {
+        if header.type == "call.updated" {
             guard let call = envelope.data.call else { throw RealtimeError.invalidEvent }
-            return UserEvent(id: envelope.id, type: envelope.type, conversationID: nil, userID: nil,
+            return UserEvent(id: envelope.id, type: header.type, conversationID: nil, userID: nil,
                              message: nil, notificationsEnabled: nil, readState: nil, call: call)
         }
         guard let scope = envelope.data.conversationId else { throw RealtimeError.invalidEvent }
-        if envelope.type.hasPrefix("message.") {
+        if header.type.hasPrefix("message.") {
             guard let message = envelope.data.message, message.conversationId == scope else { throw RealtimeError.invalidEvent }
         }
-        return UserEvent(id: envelope.id, type: envelope.type, conversationID: scope, userID: envelope.data.userId,
+        return UserEvent(id: envelope.id, type: header.type, conversationID: scope, userID: envelope.data.userId,
                          message: envelope.data.message, notificationsEnabled: envelope.data.notificationsEnabled,
                          readState: envelope.data.state, call: nil)
     }
@@ -171,7 +169,8 @@ public struct URLSessionSocketFactory: RealtimeSocketFactory {
     /// Подключается к указанному адресу пользовательских событий по защищённому WebSocket.
     /// - Parameter url: Защищённый WebSocket-адрес потока пользовательских событий.
     public func connect(_ url: URL) async throws -> any RealtimeSocket {
-        guard url.scheme == "wss", url.user == nil, url.password == nil else { throw APIError.tls }
+        guard SecureEndpointScheme.wss.allows(url) else { throw APIError.tls }
+        try Task.checkCancellation()
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil; configuration.httpShouldSetCookies = false
         configuration.urlCredentialStorage = nil; configuration.urlCache = nil
@@ -201,6 +200,7 @@ public actor UserRealtime {
     private let sockets: any RealtimeSocketFactory
     private let sleep: @Sendable (Double) async throws -> Void
     private var loop: Task<Void, Never>?
+    private var stopping: Task<Void, Never>?
     private var socket: (any RealtimeSocket)?
     private var generation = UUID()
     private var finished = false
@@ -216,22 +216,38 @@ public actor UserRealtime {
                 sleep: @escaping @Sendable (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }) {
         self.origin = origin; self.ticket = ticket; self.sockets = sockets; self.sleep = sleep
         (updates, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(256))
+        // Отмена ожидания next() завершает общий AsyncStream навсегда, в отличие от фоновой паузы.
+        continuation.onTermination = { [weak self] reason in
+            guard case .cancelled = reason else { return }
+            Task { await self?.finish() }
+        }
     }
     /// Запускает чтение потока событий, если цикл ещё не выполняется.
     public func start() {
         guard loop == nil, !finished else { return }
-        let epoch = generation
-        loop = Task { await run(epoch) }
+        let epoch = generation, pendingStop = stopping
+        loop = Task {
+            await pendingStop?.value
+            await run(epoch)
+        }
     }
     /// Останавливает цикл переподключения и закрывает его активный сокет.
     public func stop() async {
+        if loop == nil, let stopping { await stopping.value; return }
         generation = UUID()
         let stoppedGeneration = generation
         let previous = loop; loop = nil; previous?.cancel()
         let previousSocket = socket; socket = nil
-        await previousSocket?.close()
-        await previous?.value
-        if generation == stoppedGeneration && loop == nil { continuation.yield(.state(.disconnected)) }
+        // Выход из аккаунта и переход в фон могут одновременно ожидать одно закрытие.
+        let cleanup = Task {
+            await previousSocket?.close()
+            await previous?.value
+            guard generation == stoppedGeneration else { return }
+            stopping = nil
+            if loop == nil { continuation.yield(.state(.disconnected)) }
+        }
+        stopping = cleanup
+        await cleanup.value
     }
     /// Останавливает соединение и окончательно завершает поток обновлений.
     public func finish() async { finished = true; await stop(); continuation.finish() }
@@ -240,7 +256,6 @@ public actor UserRealtime {
     private func run(_ epoch: UUID) async {
         var attempt = 0
         var deduplication = EventDeduplicator()
-        var ownedSocket: (any RealtimeSocket)?
         while generation == epoch && !Task.isCancelled {
             continuation.yield(.state(attempt == 0 ? .connecting : .reconnecting))
             var limited = false
@@ -251,7 +266,7 @@ public actor UserRealtime {
                 let url = try RealtimeEndpoint.url(origin: origin, scope: .user, ticket: value)
                 let connection = try await sockets.connect(url)
                 guard generation == epoch && !Task.isCancelled else { await connection.close(); return }
-                socket = connection; ownedSocket = connection; connectedAt = Date()
+                socket = connection; connectedAt = Date()
                 continuation.yield(.state(.connected)) // Consumer reconciles REST after subscription is live.
                 while !Task.isCancelled && generation == epoch {
                     let bytes = try await connection.receive()
@@ -262,12 +277,14 @@ public actor UserRealtime {
                     }
                 }
             } catch is CancellationError { break }
-            catch ClientError.sessionExpired { continuation.yield(.authenticationRequired); break }
-            catch ClientError.accountMismatch { continuation.yield(.authenticationRequired); break }
+            catch ClientError.sessionExpired, ClientError.accountMismatch {
+                // A cancelled ticket request may finish after stop() has retired its generation.
+                if generation == epoch && !Task.isCancelled { continuation.yield(.authenticationRequired) }
+                break
+            }
             catch APIError.httpStatus(let status) { limited = status == 429 }
             catch { /* Never log ticket-bearing URLs or server payloads. */ }
-            await ownedSocket?.close(); ownedSocket = nil
-            if generation == epoch { socket = nil }
+            await closeSocket(for: epoch)
             guard generation == epoch && !Task.isCancelled else { break }
             if let connectedAt, Date().timeIntervalSince(connectedAt) >= 30 { attempt = 0 }
             continuation.yield(.state(.reconnecting))
@@ -275,7 +292,15 @@ public actor UserRealtime {
             catch { break }
             attempt += 1
         }
-        await ownedSocket?.close()
-        if generation == epoch { socket = nil }
+        await closeSocket(for: epoch)
+    }
+
+    /// Забирает сокет текущего цикла перед ожиданием, чтобы stop() не закрыл его повторно.
+    /// - Parameter epoch: Поколение подключения, которое завершает чтение.
+    private func closeSocket(for epoch: UUID) async {
+        guard generation == epoch else { return }
+        let connection = socket
+        socket = nil
+        await connection?.close()
     }
 }

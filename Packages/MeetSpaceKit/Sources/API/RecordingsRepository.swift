@@ -39,9 +39,9 @@ public struct RecordingsRepository: Sendable {
     ///   - limit: Максимальное число записей на странице.
     ///   - offset: Число элементов, пропускаемых в начале выборки.
     public func list(conferenceID: UUID, limit: Int = 100, offset: Int = 0) async throws -> [MeetingRecording] {
-        guard (1...100).contains(limit), (0...1_000_000).contains(offset) else { throw ClientError.invalidInput }
+        let query = try offsetPagination(limit: limit, offset: offset)
         struct Response: Decodable { let items: [RecordingCardDTO]? }
-        let response = try decodeJSON(Response.self, from: await client.request("GET", path: path(conferenceID), query: [URLQueryItem(name: "limit", value: String(limit)), URLQueryItem(name: "offset", value: String(offset))]))
+        let response = try decodeJSON(Response.self, from: await client.request("GET", path: path(conferenceID), query: query))
         let items = try (response.items ?? []).map { try $0.validated(origin: account.server, conferenceID: conferenceID).recording }
         guard items.count <= limit, Set(items.map(\.id)).count == items.count else { throw APIError.invalidResponse }
         return items

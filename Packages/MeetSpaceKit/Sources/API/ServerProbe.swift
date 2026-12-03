@@ -66,21 +66,6 @@ public struct ServerProbe: ServerProbing {
     }
 }
 
-private final class RedirectPolicy: NSObject, URLSessionTaskDelegate, Sendable {
-    /// Запрещает автоматические перенаправления при проверке сервера.
-    /// - Parameters:
-    ///   - session: Сетевая сессия, которой принадлежит задача.
-    ///   - task: Сетевая задача, для которой получено событие.
-    ///   - response: Ответ сервера с перенаправлением.
-    ///   - request: Запрос по адресу перенаправления, предложенный URLSession.
-    ///   - completionHandler: Обработчик URLSession, которому передаётся решение о перенаправлении.
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil) // A new origin must be explicitly entered and checked by the user.
-    }
-}
-
 public final class URLSessionTransport: HTTPTransport, Sendable {
     public static let maximumResponseBytes = 131_072
     private let session: URLSession
@@ -95,7 +80,7 @@ public final class URLSessionTransport: HTTPTransport, Sendable {
         configuration.timeoutIntervalForRequest = 15
         configuration.timeoutIntervalForResource = 20
         // No trust callbacks, custom certificates, or ATS exceptions: system TLS validation.
-        session = URLSession(configuration: configuration, delegate: RedirectPolicy(), delegateQueue: nil)
+        session = URLSession(configuration: configuration, delegate: RejectRedirectsDelegate(), delegateQueue: nil)
     }
 
     /// Завершает сетевую сессию транспорта при его освобождении.
@@ -104,7 +89,8 @@ public final class URLSessionTransport: HTTPTransport, Sendable {
     /// Получает HTTP-ответ по адресу проверки сервера.
     /// - Parameter url: Адрес запрашиваемого ресурса.
     public func get(_ url: URL) async throws -> HTTPResponse {
-        guard url.scheme == "https" else { throw APIError.tls }
+        guard SecureEndpointScheme.https.allows(url) else { throw APIError.tls }
+        try Task.checkCancellation()
         var request = URLRequest(url: url)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         do {

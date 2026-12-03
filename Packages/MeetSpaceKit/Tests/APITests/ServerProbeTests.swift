@@ -31,6 +31,25 @@ private actor TransportStub: HTTPTransport {
     await #expect(throws: APIError.redirect) { try await probe.check(ServerOrigin("https://meet.example")) }
 }
 
+@Test(arguments: ["https://meet.example/next", "https://other.example/next"])
+func sharedHTTPDelegateDeclinesRedirectOnce(_ destination: String) async throws {
+    let origin = try #require(URL(string: "https://meet.example/version"))
+    let target = try #require(URL(string: destination))
+    let response = try #require(HTTPURLResponse(url: origin, statusCode: 307, httpVersion: nil,
+                                               headerFields: ["Location": destination]))
+    let delegate = RejectRedirectsDelegate()
+    let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+    defer { session.invalidateAndCancel() }
+    let task = session.dataTask(with: origin)
+    await confirmation("Redirect decision") { decision in
+        delegate.urlSession(session, task: task, willPerformHTTPRedirection: response,
+                            newRequest: URLRequest(url: target)) { request in
+            #expect(request == nil)
+            decision()
+        }
+    }
+}
+
 @Test(arguments: [401, 403, 404, 429, 500]) func preservesHTTPStatus(_ status: Int) async throws {
     let probe = ServerProbe(transport: TransportStub(status: status))
     await #expect(throws: APIError.httpStatus(status)) { try await probe.check(ServerOrigin("https://meet.example")) }

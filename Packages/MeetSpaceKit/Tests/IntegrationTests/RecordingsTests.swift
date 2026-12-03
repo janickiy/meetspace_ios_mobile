@@ -306,6 +306,28 @@ private actor DelayedRecordingCancellation: RecordingDownloading {
     func close() { releaseFirst() }
 }
 
+@Test @MainActor func recordingsClosingAccountUnblocksTransferAndReleasesModel() async throws {
+    let downloads = DelayedRecordingCancellation()
+    let transport = RoutedTransport { _, _ in try Fixture.response(["item": RecordingFixture.card()]) }
+    var model: RecordingsModel? = RecordingsModel(client: try RecordingFixture.client(transport), downloads: downloads)
+    weak var retained = model
+    let row = RecordingLibraryItem(conference: RecordingFixture.meeting(), recording: MeetingRecording(id: RecordingFixture.recording,
+        conferenceID: RecordingFixture.conference, mode: "composite", status: "ready", createdAt: Date()))
+    await model?.select(row)
+    let pending = Task { [model] in await model?.download(fileID: RecordingFixture.file, play: true) }
+    await downloads.waitForFirstRequest()
+    let closing = Task { [model] in await model?.close() }
+    model = nil
+
+    // This downloader releases a stalled transfer only when the owner closes it.
+    for _ in 0..<100 where retained != nil { try await Task.sleep(for: .milliseconds(5)) }
+    #expect(retained == nil)
+    await downloads.releaseFirst() // Allow a broken implementation to finish without hanging the suite.
+    await closing.value
+    await pending.value
+    #expect(await downloads.removed.contains(downloads.oldURL))
+}
+
 @Test @MainActor func recordingsBackCannotDeleteNewPlaybackWhileOldCancellationDrains() async throws {
     let downloads = DelayedRecordingCancellation()
     let transport = RoutedTransport { request, _ in

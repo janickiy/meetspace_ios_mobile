@@ -16,20 +16,6 @@ public protocol RecordingDownloading: Sendable {
     func close() async
 }
 
-private final class RecordingRedirectPolicy: NSObject, URLSessionTaskDelegate, Sendable {
-    /// Запрещает переход по перенаправлению при скачивании записи.
-    /// - Parameters:
-    ///   - session: Сетевая сессия, которой принадлежит задача.
-    ///   - task: Сетевая задача, для которой получено событие.
-    ///   - response: HTTP-ответ о перенаправлении.
-    ///   - request: Запрос, предлагаемый URLSession для перехода на новый адрес.
-    ///   - completionHandler: Обработчик URLSession, которому передаётся решение о перенаправлении.
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-}
-
 /// Account-scoped temporary artifacts, streamed with bounded memory. Never attaches API
 /// credentials, follows redirects, persists signed URLs, or accepts cleartext storage URLs.
 public actor URLSessionRecordingDownloader: RecordingDownloading {
@@ -54,12 +40,29 @@ public actor URLSessionRecordingDownloader: RecordingDownloading {
         configuration.httpCookieStorage = nil; configuration.httpShouldSetCookies = false
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 30; configuration.timeoutIntervalForResource = 900
-        session = URLSession(configuration: configuration, delegate: RecordingRedirectPolicy(), delegateQueue: nil)
-        let scope = SHA256.hash(data: Data(account.id.utf8)).map { String(format: "%02x", $0) }.joined()
-        root = (baseDirectory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0])
-            .appendingPathComponent("MeetSpaceRecordings", isDirectory: true).appendingPathComponent(scope, isDirectory: true)
+        session = URLSession(configuration: configuration, delegate: RejectRedirectsDelegate(), delegateQueue: nil)
+        root = Self.cacheDirectory(for: account, baseDirectory: baseDirectory)
         // Previous process's plaintext cache is not reusable without authorization.
         try? FileManager.default.removeItem(at: root)
+    }
+    /// Удаляет временные записи аккаунта, включая файлы, оставшиеся после завершения приложения.
+    /// - Parameter account: Аккаунт, чьи временные записи удаляются.
+    package static func clearCache(for account: AccountRecord) throws {
+        let directory = cacheDirectory(for: account, baseDirectory: nil)
+        do { try FileManager.default.removeItem(at: directory) }
+        catch let error as NSError where error.domain == NSCocoaErrorDomain &&
+            error.code == CocoaError.fileNoSuchFile.rawValue { }
+    }
+
+    /// Возвращает каталог временных записей для пары сервера и пользователя.
+    /// - Parameters:
+    ///   - account: Аккаунт, которому принадлежат файлы.
+    ///   - baseDirectory: Родительский каталог или nil для системного кэша приложения.
+    private static func cacheDirectory(for account: AccountRecord, baseDirectory: URL?) -> URL {
+        let scope = SHA256.hash(data: Data(account.id.utf8)).map { String(format: "%02x", $0) }.joined()
+        return (baseDirectory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0])
+            .appendingPathComponent("MeetSpaceRecordings", isDirectory: true)
+            .appendingPathComponent(scope, isDirectory: true)
     }
     /// Закрывает сетевую сессию при освобождении загрузчика.
     deinit { session.invalidateAndCancel() }
@@ -70,17 +73,17 @@ public actor URLSessionRecordingDownloader: RecordingDownloading {
     ///   - progress: Обработчик доли переданных данных от 0 до 1.
     public func download(url: URL, file: RecordingFile, progress: TransferProgress?) async throws -> URL {
         try checkOpen()
-        guard url.scheme == "https", url.host?.isEmpty == false, url.user == nil, url.password == nil, url.fragment == nil else { throw APIError.tls }
+        guard SecureEndpointScheme.https.allows(url) else { throw APIError.tls }
         try FilePolicy.validateName(file.filename)
         guard file.available, file.sizeBytes.map({ $0 > 0 && $0 <= Self.maximumBytes }) ?? true else { throw RecordingAccessError.tooLarge }
         let supported = ["final_mp4": "video/mp4", "final_audio": "audio/mp4", "tracks_archive": "application/zip", "preview_jpg": "image/jpeg"]
         guard supported[file.type] == file.mimeType else { throw RecordingAccessError.unsupportedMedia }
         var folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        var values = URLResourceValues(); values.isExcludedFromBackup = true; try folder.setResourceValues(values)
-        let destination = folder.appendingPathComponent(file.filename)
         var committed = false
         defer { if !committed { try? FileManager.default.removeItem(at: folder) } }
+        var values = URLResourceValues(); values.isExcludedFromBackup = true; try folder.setResourceValues(values)
+        let destination = folder.appendingPathComponent(file.filename)
         #if os(iOS)
         let attributes: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.complete, .posixPermissions: 0o600]
         #else

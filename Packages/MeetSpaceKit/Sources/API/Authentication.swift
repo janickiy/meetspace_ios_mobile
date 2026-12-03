@@ -153,7 +153,9 @@ public actor AuthenticatedClient {
     private let transport: any RequestTransport
     private let secureStore: any SecureStore
     private var credentials: SessionCredentials
-    private var refreshTask: Task<SignedInAccount, Error>?
+    private var refreshTask: Task<Void, Never>?
+    private var refreshWaiters: [UUID: CheckedContinuation<Void, any Error>] = [:]
+    private var closeWaiters: [CheckedContinuation<Void, Never>]?
     private var closed = false
     private var expired = false
 
@@ -246,42 +248,84 @@ public actor AuthenticatedClient {
     /// Обновляет данные сессии и сохраняет их, объединяя параллельные запросы обновления.
     public func refresh() async throws {
         try ensureOpen()
-        if let refreshTask {
-            let result = try await refreshTask.value
-            try ensureOpen(); credentials = result.credentials
-            return
-        }
         guard let cookie = credentials.sessionCookie else { expire(); throw ClientError.sessionExpired }
-        let task = Task { [account, secureStore, transport] in
-            let result = try await AuthenticationGateway(origin: account.server, transport: transport)
-                .refresh(userID: account.user.id, cookie: cookie)
-            try Task.checkCancellation()
-            try await secureStore.write(WireJSON.encoder().encode(result.credentials), for: account.key)
-            try Task.checkCancellation()
-            return result
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Void, any Error>) in
+                do { try ensureOpen() } catch { waiter.resume(throwing: error); return }
+                refreshWaiters[id] = waiter
+                if refreshTask == nil { startRefresh(cookie: cookie) }
+            }
+        } onCancel: {
+            Task { await self.cancelRefreshWaiter(id) }
         }
-        refreshTask = task
-        defer { refreshTask = nil }
-        do {
-            let result = try await task.value
-            try ensureOpen(); credentials = result.credentials
-        } catch APIError.httpStatus(let status) where status == 401 || status == 403 {
-            expire(); throw ClientError.sessionExpired
-        } catch ClientError.accountMismatch {
-            expire(); throw ClientError.accountMismatch
+        try ensureOpen()
+    }
+    /// Завершает обновление и запись даже при отмене запроса, начавшего общую операцию.
+    /// - Parameter cookie: Cookie текущей сессии на момент запуска обновления.
+    private func startRefresh(cookie: String) {
+        refreshTask = Task { [weak self, account, secureStore, transport] in
+            let result: Result<SessionCredentials, any Error>
+            do {
+                try Task.checkCancellation()
+                let renewed = try await AuthenticationGateway(origin: account.server, transport: transport)
+                    .refresh(userID: account.user.id, cookie: cookie)
+                try Task.checkCancellation()
+                try await secureStore.write(WireJSON.encoder().encode(renewed.credentials), for: account.key)
+                result = .success(renewed.credentials)
+            } catch { result = .failure(error) }
+            await self?.finishRefresh(result)
         }
+    }
+    /// Применяет результат один раз до возобновления всех ожидающих запросов.
+    /// - Parameter result: Записанные данные сессии или ошибка общей операции.
+    private func finishRefresh(_ result: Result<SessionCredentials, any Error>) {
+        refreshTask = nil
+        resumeRefreshWaiters(with: Result {
+            try ensureOpen()
+            do { credentials = try result.get() }
+            catch APIError.httpStatus(let status) where status == 401 || status == 403 {
+                expire(); throw ClientError.sessionExpired
+            } catch ClientError.accountMismatch {
+                expire(); throw ClientError.accountMismatch
+            }
+        })
+    }
+    /// Прекращает ожидание одного запроса, сохраняя общую операцию за клиентом.
+    /// - Parameter id: Идентификатор отменённого ожидания.
+    private func cancelRefreshWaiter(_ id: UUID) {
+        refreshWaiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
+    }
+    /// Снимает все ожидания при завершении обновления или закрытии клиента.
+    /// - Parameter result: Единый результат для оставшихся запросов.
+    private func resumeRefreshWaiters(with result: Result<Void, any Error>) {
+        let waiters = refreshWaiters.values
+        refreshWaiters.removeAll()
+        for waiter in waiters { waiter.resume(with: result) }
     }
     /// Останавливает запросы клиента и возвращает признак подтверждённого выхода на сервере.
     ///
     /// Дожидается завершения записи обновлённых данных сессии перед их удалением, чтобы отменённый запрос не восстановил их в хранилище.
-    /// - Parameter logout: При true запрашивает выход на сервере и удаляет локальные данные сессии.
+    /// Повторные вызовы ждут завершения первого и возвращают false.
+    /// - Parameter logout: При первом вызове определяет, нужно ли выйти на сервере и удалить локальные данные сессии.
     public func close(logout: Bool = false) async throws -> Bool {
-        guard !closed else { return false }
+        guard !closed else {
+            // A replacement client may write the same account only after the first close drains.
+            if closeWaiters != nil {
+                await withCheckedContinuation { closeWaiters?.append($0) }
+            }
+            return false
+        }
         closed = true
+        closeWaiters = []
+        defer {
+            for waiter in closeWaiters ?? [] { waiter.resume() }
+            closeWaiters = nil
+        }
         refreshTask?.cancel()
+        resumeRefreshWaiters(with: .failure(CancellationError()))
         await transport.cancelAll()
-        if let refreshTask { _ = try? await refreshTask.value }
-        refreshTask = nil
+        await refreshTask?.value
         continuation.finish()
         guard logout else { return false }
         var revoked = false

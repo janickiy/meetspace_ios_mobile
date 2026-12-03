@@ -1,10 +1,5 @@
 import SwiftUI
 import MeetSpaceDesignSystem
-#if os(iOS)
-import UIKit
-#elseif os(macOS)
-import AppKit
-#endif
 
 enum ConferenceRoomPanelTab: CaseIterable {
     case chat, participants
@@ -13,32 +8,10 @@ enum ConferenceRoomPanelTab: CaseIterable {
 
 enum ConferenceRoomPanelColors {
     static let card = MSTheme.surface
-    static let feed = Color(light: 0xF4EFF6, dark: 0x24202C)
+    static let feed = MSTheme.adaptive(0xF4EFF6, 0x24202C)
     static let muted = MSTheme.muted
-    static let accent = Color(light: 0x6E477C, dark: 0xD5B2E4)
-    static let outgoing = Color(light: 0xF0E6F4, dark: 0x45344E)
-}
-
-private extension Color {
-    /// Создаёт цвет панели с отдельными значениями для светлой и тёмной темы.
-    /// - Parameters:
-    ///   - light: Цвет RGB для светлой темы в формате 0xRRGGBB.
-    ///   - dark: Цвет RGB для тёмной темы в формате 0xRRGGBB.
-    init(light: UInt32, dark: UInt32) {
-        #if os(iOS)
-        self = Color(uiColor: UIColor { traits in
-            let hex = traits.userInterfaceStyle == .dark ? dark : light
-            return UIColor(red: Double((hex >> 16) & 255) / 255, green: Double((hex >> 8) & 255) / 255,
-                           blue: Double(hex & 255) / 255, alpha: 1)
-        })
-        #else
-        self = Color(nsColor: NSColor(name: nil) { appearance in
-            let hex = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
-            return NSColor(red: Double((hex >> 16) & 255) / 255, green: Double((hex >> 8) & 255) / 255,
-                           blue: Double(hex & 255) / 255, alpha: 1)
-        })
-        #endif
-    }
+    static let accent = MSTheme.adaptive(0x6E477C, 0xD5B2E4)
+    static let outgoing = MSTheme.adaptive(0xF0E6F4, 0x45344E)
 }
 
 struct ConferenceRoomPanel<Content: View>: View {
@@ -85,14 +58,14 @@ struct ConferenceRoomPanel<Content: View>: View {
 }
 
 private enum ConferenceInvitationColors {
-    static let surface = Color(light: 0xFFFFFF, dark: 0x25202B)
-    static let card = Color(light: 0xF3EFF5, dark: 0x302936)
-    static let line = Color(light: 0xE6DFE9, dark: 0x493D50)
-    static let ink = Color(light: 0x27222D, dark: 0xF6F0F8)
-    static let muted = Color(light: 0x685D70, dark: 0xC4B8CB)
-    static let accent = Color(light: 0x693D78, dark: 0xD8B3E6)
-    static let accentSoft = Color(light: 0xEEE5F2, dark: 0x46334F)
-    static let buttonInk = Color(light: 0xFFFFFF, dark: 0x271A2D)
+    static let surface = MSTheme.adaptive(0xFFFFFF, 0x25202B)
+    static let card = MSTheme.adaptive(0xF3EFF5, 0x302936)
+    static let line = MSTheme.adaptive(0xE6DFE9, 0x493D50)
+    static let ink = MSTheme.adaptive(0x27222D, 0xF6F0F8)
+    static let muted = MSTheme.adaptive(0x685D70, 0xC4B8CB)
+    static let accent = MSTheme.adaptive(0x693D78, 0xD8B3E6)
+    static let accentSoft = MSTheme.adaptive(0xEEE5F2, 0x46334F)
+    static let buttonInk = MSTheme.adaptive(0xFFFFFF, 0x271A2D)
 }
 
 struct ConferenceInvitationSheet: View {
@@ -223,7 +196,35 @@ struct ConferenceInvitationSheet: View {
     }
 }
 
-struct ConferenceRoomComposer: View {
+struct ConferenceRoomChat<MessageID: Hashable, Messages: View>: View {
+    let date: Date?
+    let lastID: MessageID?
+    let contentPadding: CGFloat
+    @Binding var draft: String
+    var disabled = false
+    let send: () -> Void
+    @ViewBuilder let messages: () -> Messages
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ConferenceRoomDate(date: date)
+                        messages()
+                    }.padding(contentPadding)
+                }
+                .background(ConferenceRoomPanelColors.feed)
+                .onChange(of: lastID) { _, id in
+                    if let id { proxy.scrollTo(id, anchor: .bottom) }
+                }
+            }
+            ConferenceRoomComposer(draft: $draft, disabled: disabled, send: send)
+        }
+    }
+}
+
+private struct ConferenceRoomComposer: View {
     @Binding var draft: String
     var disabled = false
     let send: () -> Void
@@ -301,7 +302,7 @@ struct ConferenceRoomPersonLabel: View {
     }
 }
 
-struct ConferenceRoomDate: View {
+private struct ConferenceRoomDate: View {
     var date: Date?
 
     var body: some View {

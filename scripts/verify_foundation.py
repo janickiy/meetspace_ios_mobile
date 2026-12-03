@@ -28,6 +28,10 @@ def main():
         scheme = ET.parse(ROOT / f"MeetSpace.xcodeproj/xcshareddata/xcschemes/MeetSpace-{configuration}.xcscheme")
         require(scheme.find("LaunchAction").attrib["buildConfiguration"] == configuration, "Incorrect scheme configuration")
         require(len(scheme.findall("TestAction/Testables/TestableReference")) == 2, "Missing iOS test targets")
+        fixture = "CommandLineArguments/CommandLineArgument[@argument='-uitesting'][@isEnabled='YES']"
+        require(scheme.find("TestAction").get("shouldUseLaunchSchemeArgsEnv") == "NO"
+                and scheme.find("TestAction/" + fixture) is not None, "Hosted tests must use the fixture workspace")
+        require(scheme.find("LaunchAction/" + fixture) is None, "Normal launches must use live services")
     package = (ROOT / "Packages/MeetSpaceKit/Package.swift").read_text()
     for name in ("Core", "API", "Realtime", "Storage", "DesignSystem", "Features"):
         require(f'name: "MeetSpace{name}"' in package, f"Missing module {name}")

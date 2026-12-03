@@ -534,7 +534,7 @@ public struct URLSessionConferenceSocketFactory: ConferenceSocketFactory {
             throw ConferenceSignalError.invalidTicket
         }
         let url = try RealtimeEndpoint.url(origin: origin, scope: .conference(conferenceID), ticket: ticket)
-        guard url.scheme == "wss", url.user == nil, url.password == nil, url.fragment == nil else { throw ConferenceSignalError.invalidEnvelope }
+        guard SecureEndpointScheme.wss.allows(url) else { throw ConferenceSignalError.invalidEnvelope }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.setValue(origin.url.absoluteString, forHTTPHeaderField: "Origin")
         request.setValue("go-recorder.v1", forHTTPHeaderField: "Sec-WebSocket-Protocol")

@@ -35,8 +35,8 @@ public actor InstallerFixtureTransport: InstallerTransport {
         let result: [String:Any]
         if action == "plan" {
             let manifest = try InstallerBundle().manifest
-            plan = ["hash":"", "options":request["options"]!,"runnerSha256":manifest["runnerSha256"]!,"releaseSha256":try sha(canonical(manifest)),"commit":manifest["commit"]!,"releaseVersion":manifest["version"]!,"platform":["arch":"amd64"],"docker":["installed":false],"expiresAt":Int(Date().addingTimeInterval(900).timeIntervalSince1970),"resourceProfile":"standard"]
-            plan.removeValue(forKey: "hash"); plan["hash"] = try sha(canonical(plan)); result = plan
+            plan = ["options":request["options"]!,"runnerSha256":manifest["runnerSha256"]!,"releaseSha256":try sha(canonical(manifest)),"commit":manifest["commit"]!,"releaseVersion":manifest["version"]!,"platform":["arch":"amd64"],"docker":["installed":false],"expiresAt":Int(Date().addingTimeInterval(900).timeIntervalSince1970),"resourceProfile":"standard"]
+            plan["hash"] = try sha(canonical(plan)); result = plan
         } else {
             if action == "apply" { job = request["jobId"] as? String; plan = request["plan"] as? [String:Any] ?? [:] }
             guard let job else { return try canonical(["protocol":"MSI1","ok":false,"errorCode":"STATE_UNAVAILABLE"]) }

@@ -46,3 +46,34 @@ func rejectsUnsafeOrigins(_ input: String) {
     #expect(conference.path == "/api/v1/conferences/\(id.uuidString.lowercased())/ws")
     #expect(throws: (any Error).self) { try RealtimeEndpoint.url(origin: origin, scope: .user, ticket: " ") }
 }
+
+@Test func secureEndpointsRequireHostAndRejectUserInfoAndFragments() throws {
+    let download = try #require(URL(string: "https://files.example:8443/media?signature=fixture"))
+    let origin = try ServerOrigin("https://meet.example:8443")
+    let socket = try RealtimeEndpoint.url(origin: origin, scope: .user, ticket: "fixture")
+    #expect(SecureEndpointScheme.https.allows(download))
+    #expect(SecureEndpointScheme.wss.allows(socket))
+    #expect(!SecureEndpointScheme.https.allows(socket))
+    #expect(!SecureEndpointScheme.wss.allows(download))
+
+    for scheme in [SecureEndpointScheme.https, .wss] {
+        var url = URLComponents()
+        url.scheme = scheme.rawValue
+        url.path = "/status"
+        let hostless = try #require(url.url)
+        #expect(!scheme.allows(hostless))
+
+        url.host = "meet.example"
+        let valid = try #require(url.url)
+        #expect(scheme.allows(valid))
+
+        url.user = "example"
+        let withUser = try #require(url.url)
+        #expect(!scheme.allows(withUser))
+        url.user = nil
+
+        url.fragment = "section"
+        let withFragment = try #require(url.url)
+        #expect(!scheme.allows(withFragment))
+    }
+}

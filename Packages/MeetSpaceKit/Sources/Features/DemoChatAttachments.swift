@@ -1,10 +1,5 @@
 import SwiftUI
 import MeetSpaceDesignSystem
-#if os(iOS)
-import UIKit
-#else
-import AppKit
-#endif
 
 struct DemoChatAttachments: View {
     let files: [String]
@@ -21,14 +16,6 @@ struct DemoChatAttachments: View {
             default: ""
             }
             return asset.isEmpty ? nil : Bundle.module.url(forResource: asset, withExtension: "jpg", subdirectory: "ChatPhotos")
-        }
-        var image: Image? {
-            guard let url else { return nil }
-            #if os(iOS)
-            return UIImage(contentsOfFile: url.path).map(Image.init(uiImage:))
-            #else
-            return NSImage(contentsOf: url).map(Image.init(nsImage:))
-            #endif
         }
     }
 
@@ -70,8 +57,10 @@ struct DemoChatAttachments: View {
         }.padding(.top, gallery ? 0 : (photos.isEmpty ? 5 : 7)).sheet(item: $opened) { file in
             NavigationStack {
                 VStack(alignment: .leading, spacing: 15) {
-                    if let image = file.image, let url = file.url {
-                        image.resizable().scaledToFit().accessibilityLabel(file.name)
+                    if let url = file.url {
+                        LocalThumbnail(request: .init(source: .file(url), maxPixelSize: 720), mode: .fit) {
+                            Label(file.name, systemImage: "photo")
+                        }.accessibilityElement(children: .ignore).accessibilityLabel(file.name)
                         ShareLink(item: url) { Label(tr("Сохранить или поделиться"), systemImage: "square.and.arrow.up") }
                     } else {
                         Label("2,4 МБ · PDF", systemImage: "doc.text").foregroundStyle(MSTheme.accent)
@@ -93,8 +82,11 @@ struct DemoChatAttachments: View {
     private func photo(_ file: File) -> some View {
         Button { opened = file } label: {
             GeometryReader { geometry in
-                file.image?.resizable().scaledToFill()
-                    .frame(width: geometry.size.width, height: geometry.size.height).clipped()
+                if let url = file.url {
+                    LocalThumbnail(request: .init(source: .file(url), maxPixelSize: gallery ? 512 : 720)) {
+                        MSTheme.surfaceSecondary
+                    }.frame(width: geometry.size.width, height: geometry.size.height).clipped()
+                }
             }
         }.buttonStyle(.plain).accessibilityLabel(file.name)
     }

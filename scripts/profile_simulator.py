@@ -24,6 +24,22 @@ SCOPE = ("Debug iOS Simulator app, early post-launch/idle welcome UI, -uitesting
          "30 calls, network throughput, physical-device CPU/memory/energy, or absence of leaks.")
 
 
+def export_queries(root, slug):
+    """Use only data sources advertised by the first recorded run."""
+    run = root.find('./run[@number="1"]')
+    if run is None:
+        return []
+    schemas = sorted({table.get("schema") for table in run.findall("./data/table") if table.get("schema")})
+    queries = [(name, f'/trace-toc/run[@number="1"]/data/table[@schema="{name}"]')
+               for name in schemas if re.fullmatch(r"[A-Za-z0-9_.-]+", name)
+               and (name == "time-profile" if slug == "cpu" else re.search(r"alloc|heap", name, re.I))]
+    # Xcode 27.2 exposes Allocations as a track detail without an allocation schema.
+    detail = 'tracks/track[@name="Allocations"]/details/detail[@name="Statistics"]'
+    if slug == "allocations" and not queries and run.find(detail + '[@kind="table"]') is not None:
+        return [("Allocations.Statistics", '/trace-toc/run[@number="1"]/' + detail)]
+    return queries[:2]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--simulator", required=True, help="Exact test simulator UUID; no device/name fallback")
@@ -237,7 +253,7 @@ def main():
                        "--attach", pid, "--time-limit", f"{args.seconds}s", "--output", str(trace)]
             if "--no-prompt" in record_help:
                 command.append("--no-prompt")
-            recorded, _ = run(slug + "-record", command, timeout=args.seconds + 25)
+            recorded, _ = run(slug + "-record", command, timeout=args.seconds + 65)
             capture["recordExitCode"] = recorded.get("exitCode")
             capture["trace"] = trace.name
             capture["traceBytes"] = sum(p.stat().st_size for p in trace.rglob("*") if p.is_file()) if trace.is_dir() else 0
@@ -263,14 +279,9 @@ def main():
                 capture["status"] = "FAIL"
                 capture["reason"] = "Trace TOC does not confirm target PID; inspect original TOC before any attribution"
                 continue
-            choices = [name for name in capture["tables"] if (name == "time-profile" if slug == "cpu" else re.search(r"alloc|heap", name, re.I))]
             capture["tableExports"] = []
-            # Schema names come from this trace, not from assumed Xcode versions.
-            for index, schema in enumerate(choices[:2]):
-                if not re.fullmatch(r"[A-Za-z0-9_.-]+", schema):
-                    continue
+            for index, (schema, xpath) in enumerate(export_queries(root, slug)):
                 xml = out / f"{slug}-table-{index}.xml"
-                xpath = f'/trace-toc/run[@number="1"]/data/table[@schema="{schema}"]'
                 data_result, _ = run(slug + f"-table-{index}-export", ["xcrun", "xctrace", "export", "--input", str(trace), "--xpath", xpath, "--output", str(xml)], timeout=12)
                 rows = None
                 if success(data_result) and xml.exists():

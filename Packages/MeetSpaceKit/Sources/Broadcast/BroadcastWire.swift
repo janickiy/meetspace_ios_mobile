@@ -2,11 +2,19 @@ import Foundation
 import Darwin
 
 enum BroadcastWire {
+    static let signature = Data("MSB1".utf8)
+    static let frameHeaderBytes = 52
     static let maximumFrameBytes = 1280 * 720 * 4
     static let descriptorName = "broadcast-session.json"
     static let socketName = "b.sock"
     static let lockName = "broadcast.lock"
-    enum Kind: UInt32 { case hello = 1, welcome, heartbeat, frame, paused, resumed, stopped }
+    enum Kind: UInt32 {
+        case hello = 1, welcome, heartbeat, frame, paused, resumed, stopped
+
+        var maximumPayloadBytes: Int {
+            self == .frame ? BroadcastWire.maximumFrameBytes + BroadcastWire.frameHeaderBytes : 2048
+        }
+    }
     struct Descriptor: Codable, Sendable {
         let version: Int
         let sessionID: UUID
@@ -21,7 +29,7 @@ enum BroadcastWire {
     ///   - kind: Тип передаваемого сообщения.
     ///   - count: Число байтов полезной нагрузки.
     static func header(kind: Kind, count: Int) -> Data {
-        var data = Data([0x4D, 0x53, 0x42, 0x31])
+        var data = signature
         append(kind.rawValue, to: &data); append(UInt32(count), to: &data)
         return data
     }
@@ -56,7 +64,7 @@ enum BroadcastWire {
     ///   - data: Полезная нагрузка пакета с кадром.
     ///   - descriptor: Описание ожидаемого сеанса и допустимых размеров.
     static func frame(_ data: Data, descriptor: Descriptor) throws -> ScreenBroadcastFrame {
-        guard data.count >= 52 else { throw ScreenBroadcastError.invalidFrame }
+        guard data.count >= frameHeaderBytes else { throw ScreenBroadcastError.invalidFrame }
         guard let string = String(data: data.prefix(36), encoding: .utf8),
               let id = UUID(uuidString: string), id == descriptor.sessionID else { throw ScreenBroadcastError.staleSession }
         let width = Int(try integer(UInt32.self, data, at: 36)), height = Int(try integer(UInt32.self, data, at: 40))
@@ -65,7 +73,7 @@ enum BroadcastWire {
             throw ScreenBroadcastError.invalidFrame
         }
         return try ScreenBroadcastFrame(sessionID: id, width: width, height: height, rowBytes: width * 4,
-            timestampNs: Int64(stamp), pixels: data.subdata(in: 52..<data.count)).validated(configuration: descriptor.configuration)
+            timestampNs: Int64(stamp), pixels: data.subdata(in: frameHeaderBytes..<data.count)).validated(configuration: descriptor.configuration)
     }
     /// Формирует адрес UNIX-сокета в общем каталоге и проверяет длину пути.
     /// - Parameter directory: Каталог для сокета демонстрации.
@@ -154,7 +162,7 @@ final class BroadcastSocket: @unchecked Sendable {
     ///   - count: Требуемый размер данных в байтах.
     ///   - deadline: Предельное время чтения по монотонным часам в наносекундах.
     func read(_ count: Int, until deadline: UInt64) throws -> Data {
-        guard count >= 0, count <= BroadcastWire.maximumFrameBytes + 52 else { throw ScreenBroadcastError.invalidFrame }
+        guard count >= 0, count <= BroadcastWire.Kind.frame.maximumPayloadBytes else { throw ScreenBroadcastError.invalidFrame }
         var data = Data(count: count)
         try data.withUnsafeMutableBytes { bytes in
             var offset = 0
@@ -173,12 +181,12 @@ final class BroadcastSocket: @unchecked Sendable {
     func readPacket(timeout: Double) throws -> (BroadcastWire.Kind, Data) {
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeout * 1_000_000_000)
         let header = try read(12, until: deadline)
-        guard header.prefix(4) == Data([0x4D, 0x53, 0x42, 0x31]),
+        guard header.starts(with: BroadcastWire.signature),
               let kind = BroadcastWire.Kind(rawValue: try BroadcastWire.integer(UInt32.self, header, at: 4)) else {
             throw ScreenBroadcastError.invalidFrame
         }
         let count = Int(try BroadcastWire.integer(UInt32.self, header, at: 8))
-        guard count <= (kind == .frame ? BroadcastWire.maximumFrameBytes + 52 : 2048) else { throw ScreenBroadcastError.invalidFrame }
+        guard count <= kind.maximumPayloadBytes else { throw ScreenBroadcastError.invalidFrame }
         return (kind, try read(count, until: deadline))
     }
     /// Последовательно записывает целый пакет. Тайм-аут после частичной записи завершает передачу с ошибкой.
@@ -189,7 +197,7 @@ final class BroadcastSocket: @unchecked Sendable {
     func send(_ kind: BroadcastWire.Kind, payload: Data = Data(), dropIfBusy: Bool = false) throws -> Bool {
         if dropIfBusy { guard writer.try() else { return false } } else { writer.lock() }
         defer { writer.unlock() }
-        guard payload.count <= (kind == .frame ? BroadcastWire.maximumFrameBytes + 52 : 2048) else {
+        guard payload.count <= kind.maximumPayloadBytes else {
             throw ScreenBroadcastError.invalidFrame
         }
         let deadline = DispatchTime.now().uptimeNanoseconds + 500_000_000

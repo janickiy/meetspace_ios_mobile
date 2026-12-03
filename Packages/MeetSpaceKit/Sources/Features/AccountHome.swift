@@ -1,5 +1,4 @@
 import SwiftUI
-import ImageIO
 import MeetSpaceDesignSystem
 
 struct ProfileAvatar: View {
@@ -9,18 +8,19 @@ struct ProfileAvatar: View {
     var cornerRadius: CGFloat?
     var photo: Data?
     var body: some View {
-        let initials = name.split(whereSeparator: \.isWhitespace).compactMap { $0.first(where: { $0.isLetter || $0.isNumber }) }.prefix(2)
         Group {
-            if let photo, let source = CGImageSourceCreateWithData(photo as CFData, nil),
-               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: max(128, Int(size * 3))
-               ] as CFDictionary) {
-                Image(decorative: image, scale: 1).resizable().scaledToFill()
-            } else { Text(String(initials).uppercased()) }
+            if let photo {
+                LocalThumbnail(request: .init(source: .photo(photo), maxPixelSize: max(128, Int(size * 3)))) { initials }
+            } else { initials }
         }.font(MSTheme.font(size * 0.36, weight: .semibold))
             .foregroundStyle(MSTheme.accent).frame(width: size, height: height ?? size)
             .background(MSTheme.accentSoft, in: RoundedRectangle(cornerRadius: cornerRadius ?? size / 2))
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius ?? size / 2)).accessibilityHidden(true)
+    }
+
+    private var initials: Text {
+        let letters = name.split(whereSeparator: \.isWhitespace).compactMap { $0.first(where: { $0.isLetter || $0.isNumber }) }.prefix(2)
+        return Text(String(letters).uppercased())
     }
 }
 

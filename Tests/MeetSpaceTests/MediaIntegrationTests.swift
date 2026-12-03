@@ -3,13 +3,46 @@ import XCTest
 import MeetSpaceCore
 import MeetSpaceMedia
 import MeetSpaceBroadcast
+@preconcurrency import WebRTC
 
 /// Hosted iOS tests load the actual M156 binary. They deliberately do not request camera/microphone
 /// access, and therefore do not replace the required physical-device capture/interoperability tests.
 @MainActor final class MediaIntegrationTests: XCTestCase {
+    /// Проверяет, что согласованные неактивные видеосекции не объявляются входящими дорожками.
+    func testInactiveVideoSectionsDoNotPublishRemoteTracks() async throws {
+        let media = ConferenceMediaFactory.make()
+        try await media.configure(ConferenceMediaConfiguration(iceServers: [], maxPeers: 2, mediaPeerID: UUID()))
+        do {
+            let offer = try await media.makeOffer(iceRestart: false)
+            let factory = RTCPeerConnectionFactory()
+            let configuration = RTCConfiguration()
+            configuration.sdpSemantics = .unifiedPlan
+            let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
+            let remote = try XCTUnwrap(factory.peerConnection(with: configuration, constraints: constraints, delegate: nil))
+            defer { remote.close() }
+            try await remote.setRemoteDescription(RTCSessionDescription(type: .offer, sdp: offer.sdp))
+            let answer: RTCSessionDescription = try await withCheckedThrowingContinuation { continuation in
+                remote.answer(for: constraints) { description, error in
+                    if let description { continuation.resume(returning: description) }
+                    else { continuation.resume(throwing: error ?? ConferenceMediaError.negotiation) }
+                }
+            }
+            let videoSections = answer.sdp.components(separatedBy: "\r\nm=").filter { $0.hasPrefix("video ") }
+            XCTAssertEqual(videoSections.count, 4)
+            XCTAssertTrue(videoSections.allSatisfy { $0.contains("a=inactive") })
+            try await media.applyAnswer(answer.sdp)
+            await media.close()
+            var receivedVideo = 0
+            for await event in media.events {
+                if case .videoTrackAdded(let track) = event, !track.isLocal { receivedVideo += 1 }
+            }
+            XCTAssertEqual(receivedVideo, 0)
+        } catch { await media.close(); throw error }
+    }
+
     /// Проверяет создание предложения и повторные циклы открытия и закрытия нативного WebRTC без захвата с устройств.
     func testNativePeerOfferAndCloseCyclesWithCaptureOff() async throws {
-        for _ in 0..<4 {
+        for _ in 0..<50 {
             let media = ConferenceMediaFactory.make()
             do {
                 try await media.configure(ConferenceMediaConfiguration(iceServers: [], maxPeers: 4, mediaPeerID: UUID()))

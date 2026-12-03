@@ -11,6 +11,13 @@ import SwiftUI
 
 /// Only explicit DEBUG UI-test launches use doubles. No network or persistent test credentials.
 enum UITestDependencies {
+    /// Задерживает ответ выбранных тестовых сервисов, сохраняя отмену при закрытии экрана.
+    private static func simulateLatencyIfNeeded() async throws {
+        if ProcessInfo.processInfo.arguments.contains("-slow-network") {
+            try await Task.sleep(for: .milliseconds(750))
+        }
+    }
+
     /// Собирает изолированные зависимости для UI-тестов с локальным сервером, хранилищами и имитацией устройств.
     @MainActor static func make() -> AppDependencies {
         let server = Server()
@@ -166,6 +173,7 @@ enum UITestDependencies {
         ///   - ticket: Билет подключения из API. Тестовый сервер принимает локальное соединение без проверки билета.
         func connect(origin: ServerOrigin, conferenceID: UUID, ticket: String) async throws -> any ConferenceSocket {
             guard origin.displayName == "fixture.example" else { throw APIError.offline }
+            try await UITestDependencies.simulateLatencyIfNeeded()
             let socket = MeetingSocket(conferenceID: conferenceID)
             await socket.deliver(try await server.conferenceState(conferenceID))
             return socket
@@ -430,12 +438,12 @@ enum UITestDependencies {
         private func conversation(_ id: String, account: String? = nil) -> [String: Any] {
             if let group = groups[id] { return group }
             let user = account ?? first
-            let preview: String
-            if let messages = messages[direct] {
-                preview = messages.dropFirst(clearedDirectCount[user] ?? 0).last?["text"] as? String ?? ""
-            } else { preview = "Проверка интерфейса чата" }
+            let history = messages[direct]
+            let last = history?.dropFirst(clearedDirectCount[user] ?? 0).last
+            let preview = history == nil ? "Проверка интерфейса чата" : (last?["text"] as? String ?? "")
             return ["id": direct, "type": "direct", "peer": ["id": peer, "displayName": "Тестовый собеседник"],
                     "description": "", "updatedAt": "2026-11-05T10:00:00Z", "preview": preview,
+                    "lastMessageId": last?["id"] ?? NSNull(),
                     "unreadCount": 0, "notificationsEnabled": directNotifications[user] ?? true]
         }
         /// Формирует сообщение со ссылкой для проверки подгрузки материалов.
@@ -506,21 +514,23 @@ enum UITestDependencies {
         /// Сериализует начальное состояние участника и комнаты для тестового сигнального сокета.
         /// - Parameter id: Идентификатор комнаты личного звонка или встречи.
         func conferenceState(_ id: UUID) throws -> Data {
-            if id.uuidString.lowercased() == callRoomID, call?["status"] as? String == "accepted" {
-                var own = callMember(), remote = callMember(remote: true); own["online"] = true; remote["online"] = true
-                return try JSONSerialization.data(withJSONObject: ["version": 1, "id": UUID().uuidString.lowercased(),
-                    "type": "conference.state", "conferenceId": callRoomID, "timestamp": "2026-11-06T10:00:00Z",
-                    "data": ["connectionId": UUID().uuidString.lowercased(), "participantId": participantID,
-                             "status": "active", "participants": [own, remote]]])
+            let roomID = id.uuidString.lowercased()
+            let members: [[String: Any]], timestamp: String
+            if roomID == callRoomID, call?["status"] as? String == "accepted" {
+                members = [callMember(), callMember(remote: true)]
+                timestamp = "2026-11-06T10:00:00Z"
+            } else {
+                guard roomID == conferenceID, conferenceJoined else { throw APIError.httpStatus(403) }
+                members = conferenceMembers()
+                timestamp = "2026-11-05T10:00:00Z"
             }
-            guard id.uuidString.lowercased() == conferenceID, conferenceJoined else { throw APIError.httpStatus(403) }
-            let participants = conferenceMembers().map { member in
+            let participants = members.map { member in
                 var online = member
                 online["online"] = true
                 return online
             }
             return try JSONSerialization.data(withJSONObject: ["version": 1, "id": UUID().uuidString.lowercased(),
-                "type": "conference.state", "conferenceId": conferenceID, "timestamp": "2026-11-05T10:00:00Z",
+                "type": "conference.state", "conferenceId": roomID, "timestamp": timestamp,
                 "data": ["connectionId": UUID().uuidString.lowercased(), "participantId": participantID,
                          "status": "active", "participants": participants]])
         }
@@ -529,10 +539,13 @@ enum UITestDependencies {
         ///   - request: HTTP-запрос клиента с методом, путём и данными.
         ///   - limit: Запрошенный лимит ответа в байтах. Тестовый транспорт его не применяет.
         ///   - uploadFile: Адрес файла загрузки. Файловый обмен здесь имитируется.
-        ///   - progress: Обработчик прогресса передачи из интерфейса транспорта. Тестовые ответы возвращаются сразу.
+        ///   - progress: Обработчик прогресса передачи из интерфейса транспорта.
         func send(_ request: URLRequest, limit: Int, uploadFile: URL?, progress: TransferProgress?) async throws -> NetworkResponse {
             guard request.url?.host == "fixture.example" else { throw APIError.offline }
             let path = request.url!.path.lowercased()
+            if path.hasSuffix("/auth/login") || path.hasSuffix("/messages") {
+                try await UITestDependencies.simulateLatencyIfNeeded()
+            }
             let parts = path.split(separator: "/").map(String.init)
             let body = (try? request.httpBody.map { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? nil
             let selected = request.value(forHTTPHeaderField: "Authorization")?.hasSuffix(second) == true ? second : first

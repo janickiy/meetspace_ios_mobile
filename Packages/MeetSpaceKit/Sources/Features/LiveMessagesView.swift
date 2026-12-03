@@ -159,6 +159,21 @@ struct LiveMessagesView: View {
     }
 }
 
+struct ThreadScrollTarget: Equatable {
+    let lastMessageID: UUID?
+    let submittedDraftID: UUID?
+
+    /// Переходит к концу при первом показе, собственной отправке или чтении последних сообщений.
+    /// - Parameters:
+    ///   - previous: Идентификаторы до обновления истории.
+    ///   - endVisible: Был ли конец истории виден до поступления сообщения.
+    func followsLatest(after previous: Self, endVisible: Bool) -> Bool {
+        if submittedDraftID != nil, submittedDraftID != previous.submittedDraftID { return true }
+        return lastMessageID != nil && lastMessageID != previous.lastMessageID &&
+            (previous.lastMessageID == nil || endVisible)
+    }
+}
+
 struct LiveThreadView: View {
     @Bindable var model: MessagingModel
     let app: AppModel
@@ -174,6 +189,7 @@ struct LiveThreadView: View {
     @Environment(\.chatMenu) private var chatMenu
     @FocusState private var composerFocused: Bool
     @State private var coveredConversation: UUID?
+    @State private var endVisible = true
     @State private var chatInfo = false
     private enum AfterInfo { case edit, call(DirectCallPeer, video: Bool) }
     @State private var afterInfo: AfterInfo?
@@ -193,6 +209,13 @@ struct LiveThreadView: View {
     #if canImport(UIKit)
     @State private var sharing: MessageShareRequest?
     #endif
+    private var threadCovered: Bool {
+        #if canImport(UIKit)
+        if sharing != nil { return true }
+        #endif
+        return chatMenu?.isPresented == true || chatInfo || ownCard || folders || groupDetails ||
+            importing || forwardingMessage != nil || localDelete
+    }
     private var selectedShareText: String { model.selectedMessages.map { "\($0.senderName):\n\($0.shareText)" }.joined(separator: "\n\n") }
     private var threadHeader: some View {
         ChatThreadHeading(name: model.conversation?.title ?? tr("Чат"),
@@ -292,7 +315,9 @@ struct LiveThreadView: View {
                 Text(tr("Введите минимум 2 символа.")).font(MSTheme.font(11)).foregroundStyle(MSTheme.muted)
             }
             ScrollViewReader { proxy in
-                let pins = model.timeline.messages.filter { $0.pinned && $0.isActionable }
+                let history = model.timeline.messages
+                let pins = history.filter { $0.pinned && $0.isActionable }
+                let target = ThreadScrollTarget(lastMessageID: history.last?.id, submittedDraftID: model.lastSubmittedDraftID)
                 if !showsSearch, let first = pins.first {
                     ChatPinnedBar(preview: first.shareText, count: pins.count) { proxy.scrollTo(first.id, anchor: .center) }
                 }
@@ -315,11 +340,11 @@ struct LiveThreadView: View {
                                 Button(tr("Повторить")) { Task { await model.reloadHistory(id) } }.buttonStyle(MSButtonStyle(primary: false))
                             }
                             if model.historyState == .empty { Text(tr("Пока нет сообщений")).foregroundStyle(MSTheme.muted) }
-                            if let first = model.timeline.messages.first {
+                            if let first = history.first {
                                 Text(first.createdAt.formatted(date: .long, time: .omitted)).font(MSTheme.font(10)).foregroundStyle(MSTheme.muted).frame(minHeight: 15)
                                 if width < 780 || model.selectingMessages { ChatGestureHint(selecting: model.selectingMessages).padding(.vertical, 4) }
                             }
-                            ForEach(model.timeline.messages) { message in bubble(message).id(message.id) }
+                            ForEach(history) { message in bubble(message).id(message.id) }
                             ForEach(model.pending.filter { $0.conversation == id }) { pending in
                                 VStack(alignment: .trailing, spacing: 6) {
                                     Text(pending.draft.text)
@@ -330,12 +355,14 @@ struct LiveThreadView: View {
                                     .frame(maxWidth: .infinity, alignment: .trailing)
                             }
                             Color.clear.frame(height: 1).id("latest")
+                                .onScrollVisibilityChange { endVisible = $0 }
                         }
                     }.padding(.horizontal, width >= 780 ? 24 : 12).padding(.top, width >= 780 ? 20 : 18).padding(.bottom, 8)
-                }.onChange(of: model.timeline.messages.last?.id) { _, _ in
-                    if !showsSearch { proxy.scrollTo("latest", anchor: .bottom) }
+                }.onChange(of: target) { previous, current in
+                    if !showsSearch, current.followsLatest(after: previous, endVisible: endVisible) {
+                        proxy.scrollTo("latest", anchor: .bottom)
+                    }
                 }
-                .onChange(of: model.pending.count) { _, _ in if !showsSearch { proxy.scrollTo("latest", anchor: .bottom) } }
             }
             if let error = model.error {
                 HStack { Text(tr(error)); Spacer(); Button(tr("Закрыть")) { model.error = nil } }
@@ -359,10 +386,9 @@ struct LiveThreadView: View {
                 if !resuming || model.historyState == .loading { await model.open(id) }
             }
             .onDisappear {
-                guard model.conversation?.id == id else { return }
                 // Full-screen chat sheets cover the thread temporarily. Keep its loaded history and selection.
-                if chatMenu?.isPresented == true || chatInfo { coveredConversation = id }
-                else { model.hide(id); model.cancelMessageSelection() }
+                if threadCovered { coveredConversation = id }
+                else { model.hide(id) }
             }
             .task(id: query) {
                 do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
@@ -473,14 +499,18 @@ struct LiveThreadView: View {
                 }
             }
             HStack(alignment: .bottom, spacing: 10) {
-                Button { importing = true } label: { WorkspaceIcon("paperclip", size: 22).frame(width: 48, height: 48) }
-                    .buttonStyle(.plain).accessibilityLabel(tr("Прикрепить файл"))
+                Button { importing = true } label: {
+                    WorkspaceIcon("paperclip", size: 22).frame(width: 48, height: 48)
+                        .contentShape([.interaction, .accessibility], Rectangle())
+                }.buttonStyle(.plain).accessibilityLabel(tr("Прикрепить файл"))
                     .disabled(model.uploads.count >= 5 || model.editing != nil).accessibilityIdentifier("attachFile")
                 TextField(tr("Написать сообщение…"), text: $model.text, axis: .vertical).lineLimit(1...6)
                     .focused($composerFocused)
                     .font(MSTheme.font(13)).textFieldStyle(.plain).padding(12).frame(minHeight: 48)
                     .background(MSTheme.background, in: RoundedRectangle(cornerRadius: 12))
                     .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(MSTheme.line) }
+                    .contentShape([.interaction, .accessibility], Rectangle())
+                    .onTapGesture { composerFocused = true }
                     .accessibilityIdentifier("messageComposer")
                 Button { model.send() } label: {
                     WorkspaceIcon("arrow.up", size: 22)

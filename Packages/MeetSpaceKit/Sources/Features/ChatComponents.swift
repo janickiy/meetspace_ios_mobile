@@ -26,6 +26,13 @@ extension EnvironmentValues {
     @Entry var chatPaneWidth: CGFloat? = nil
 }
 
+/// Собирает прописные первые символы двух первых слов.
+/// - Parameter name: Отображаемое имя.
+func nameInitials(_ name: String) -> String {
+    let initials = name.split(whereSeparator: \.isWhitespace).prefix(2).compactMap(\.first)
+    return String(initials).uppercased()
+}
+
 struct ChatAvatar: View {
     let name: String
     var initials: String? = nil
@@ -43,8 +50,7 @@ struct ChatAvatar: View {
     }
 
     var body: some View {
-        let letters = name.split(whereSeparator: \.isWhitespace).prefix(2).compactMap(\.first)
-        Text(initials ?? String(letters).uppercased())
+        Text(initials ?? nameInitials(name))
             .font(MSTheme.font(listRow ? 18 : size * 0.32, weight: .semibold)).foregroundStyle(colors.1)
             .frame(width: listRow ? 51 : size, height: listRow ? 53 : size)
             .background(colors.0, in: RoundedRectangle(cornerRadius: listRow ? 17 : size * 0.32, style: .circular))
@@ -342,17 +348,7 @@ private struct ChatDeliveryMark: View {
 }
 
 func chatGroupSubtitle(_ count: Int) -> String {
-    "\(tr("Группа")) · \(chatMemberCount(count))"
-}
-
-func chatMemberCount(_ count: Int) -> String {
-    let noun: String = switch (count % 100, count % 10) {
-    case (11...14, _): "участников"
-    case (_, 1): "участник"
-    case (_, 2...4): "участника"
-    default: "участников"
-    }
-    return "\(count) \(tr(noun))"
+    "\(tr("Группа")) · \(participantCountText(count))"
 }
 
 struct ChatListRow: View {
@@ -432,7 +428,8 @@ struct ChatFilterBar: View {
                                 Text(unread).font(MSTheme.font(11)).padding(.horizontal, 5).frame(minHeight: 18.5)
                                     .background(MSTheme.surfaceSecondary, in: Capsule()).foregroundStyle(MSTheme.muted)
                             }
-                        }.frame(minHeight: 51)
+                        }.frame(minWidth: 44, minHeight: 51)
+                            .contentShape([.interaction, .accessibility], Rectangle())
                             .foregroundStyle(filter == value ? MSTheme.ink : MSTheme.muted)
                             .overlay(alignment: .bottom) { if filter == value { Rectangle().fill(MSTheme.brandAccent).frame(height: 3) } }
                     }.buttonStyle(.plain).accessibilityAddTraits(filter == value ? .isSelected : [])
@@ -445,7 +442,8 @@ struct ChatFilterBar: View {
                     HStack(spacing: 4) {
                         Text(tr(filter == .groups ? "Группы" : "Папки")).font(MSTheme.font(14, weight: .semibold))
                         WorkspaceIcon("chevron.down", size: 13)
-                    }.frame(minHeight: 50)
+                    }.frame(minWidth: 44, minHeight: 50)
+                        .contentShape([.interaction, .accessibility], Rectangle())
                 }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).foregroundStyle(filter == .groups ? MSTheme.ink : MSTheme.muted)
             }.padding(.horizontal, width >= 780 ? 16 : 17).padding(.bottom, 1)
         }.scrollIndicators(.hidden).overlay(alignment: .bottom) { Rectangle().fill(MSTheme.line).frame(height: 1) }

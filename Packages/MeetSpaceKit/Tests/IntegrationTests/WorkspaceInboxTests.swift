@@ -76,3 +76,30 @@ private actor InboxPagesFixture {
     #expect(await fixture.acknowledged == [fixture.first])
     _ = try await client.close()
 }
+
+
+@Test @MainActor func inboxIsBoundToOneSessionIncludingReloginToTheSameAccount() async throws {
+    let account = try Fixture.account()
+    let fixture = InboxPagesFixture()
+    let transport = RoutedTransport { request, _ in try await fixture.respond(request) }
+    let client = AuthenticatedClient(account: account, credentials: Fixture.credentials(),
+                                     secureStore: TestSecrets(), transport: transport)
+    let replacement = AuthenticatedClient(account: account, credentials: Fixture.credentials(),
+                                          secureStore: TestSecrets(), transport: transport)
+    let inbox = WorkspaceInbox()
+    #expect(!inbox.ownsSession(nil, demo: false))
+    await inbox.refresh(using: client, demo: false)
+    #expect(inbox.ownsSession(client, demo: false))
+    #expect(!inbox.ownsSession(replacement, demo: false))
+    #expect(!inbox.ownsSession(nil, demo: true))
+    await inbox.refresh(using: replacement, demo: false)
+    #expect(inbox.ownsSession(client, demo: false))
+    #expect(await transport.requests.count == 1)
+
+    let demo = WorkspaceInbox()
+    await demo.refresh(using: nil, demo: true)
+    #expect(demo.ownsSession(nil, demo: true))
+    #expect(!demo.ownsSession(client, demo: false))
+    _ = try await client.close()
+    _ = try await replacement.close()
+}

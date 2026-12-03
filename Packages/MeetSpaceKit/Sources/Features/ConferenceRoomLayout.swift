@@ -186,6 +186,7 @@ struct ConferenceRoomAttendee: Identifiable, Equatable {
     var own = false
     var microphone = false
     var speechLevel: Double = 0
+    var cameraOwnerID: UUID?
 
     var speaking: Bool { microphone && speechLevel > 0 }
     var microphoneStatus: String {
@@ -243,15 +244,8 @@ struct ConferenceRoomStage<Visual: View, ScreenShare: View>: View {
         pinned ?? attendees.first(where: \.speaking) ?? attendees.first { !$0.own } ?? attendees.first
     }
     private var ordered: [ConferenceRoomAttendee] {
-        attendees.filter { !$0.own } + attendees.filter(\.own)
-    }
-    private var countLabel: String {
-        let count = roster.count, tens = count % 100, ones = count % 10
-        let noun = if (11...14).contains(tens) { "участников" }
-            else if ones == 1 { "участник" }
-            else if (2...4).contains(ones) { "участника" }
-            else { "участников" }
-        return "\(count) \(tr(noun))"
+        let remote = roster.filter { !$0.own }
+        return showSelf ? remote + roster.filter(\.own) : remote
     }
 
     var body: some View {
@@ -298,7 +292,7 @@ struct ConferenceRoomStage<Visual: View, ScreenShare: View>: View {
     private var participantCount: some View {
         HStack(spacing: 7) {
             WorkspaceIcon("person.2", size: 15)
-            Text(countLabel).font(MSTheme.font(wide ? 12 : 10))
+            Text(participantCountText(roster.count)).font(MSTheme.font(wide ? 12 : 10))
         }.foregroundStyle(ConferenceRoomColors.muted).accessibilityIdentifier("conferenceParticipantCount")
     }
 
@@ -496,17 +490,18 @@ struct ConferenceRoomStage<Visual: View, ScreenShare: View>: View {
     ///   - width: Доступная ширина галереи в пунктах.
     ///   - height: Доступная высота галереи в пунктах.
     private func gallery(width: CGFloat, height: CGFloat) -> some View {
-        let columns = attendees.count == 1 ? 1 : (wide && width >= 960 && attendees.count != 4 ? 3 : 2)
+        let people = ordered
+        let columns = people.count == 1 ? 1 : (wide && width >= 960 && people.count != 4 ? 3 : 2)
         let gap: CGFloat = wide ? 10 : 7
-        let rows = max(1, min(columns == 3 ? 2 : 3, (attendees.count + columns - 1) / columns))
+        let rows = max(1, min(columns == 3 ? 2 : 3, (people.count + columns - 1) / columns))
         let fittingWidth = max(90, (height - CGFloat(rows - 1) * gap) * videoAspectRatio / CGFloat(rows))
         let proposedWidth = max(0, (width - CGFloat(columns - 1) * gap) / CGFloat(columns))
         let tileWidth = wide ? min(proposedWidth, fittingWidth) : proposedWidth
         let tileHeight = tileWidth / videoAspectRatio
         return VStack(spacing: gap) {
-            ForEach(Array(stride(from: 0, to: ordered.count, by: columns)), id: \.self) { offset in
+            ForEach(Array(stride(from: 0, to: people.count, by: columns)), id: \.self) { offset in
                 HStack(spacing: gap) {
-                    ForEach(ordered[offset..<min(offset + columns, ordered.count)]) { attendee in
+                    ForEach(people[offset..<min(offset + columns, people.count)]) { attendee in
                         tile(attendee, width: tileWidth, height: tileHeight, gallery: true)
                     }
                 }

@@ -7,7 +7,7 @@
       </BuildActionEntry>
     </BuildActionEntries>
   </BuildAction>
-  <TestAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.LLDB" shouldUseLaunchSchemeArgsEnv="YES">
+  <TestAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.LLDB" shouldUseLaunchSchemeArgsEnv="NO">
     <Testables>
       <TestableReference skipped="NO" parallelizable="NO">
         <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="11D4AE41AD30B351ACA40338" BuildableName="MeetSpaceTests.xctest" BlueprintName="MeetSpaceTests" ReferencedContainer="container:MeetSpace.xcodeproj" />
@@ -16,6 +16,9 @@
         <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="F1E24C28410584307FAB8488" BuildableName="MeetSpaceUITests.xctest" BlueprintName="MeetSpaceUITests" ReferencedContainer="container:MeetSpace.xcodeproj" />
       </TestableReference>
     </Testables>
+    <CommandLineArguments>
+      <CommandLineArgument argument="-uitesting" isEnabled="YES" />
+    </CommandLineArguments>
   </TestAction>
   <LaunchAction buildConfiguration="Release" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.LLDB" launchStyle="0" useCustomWorkingDirectory="NO" ignoresPersistentStateOnLaunch="NO" debugDocumentVersioning="YES" allowLocationSimulation="YES">
     <BuildableProductRunnable runnableDebuggingMode="0">
