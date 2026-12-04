@@ -152,11 +152,27 @@ func sha(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: 
 func object(_ data: Data) throws -> [String:Any] {
     guard data.count <= 256 * 1024, let value = try JSONSerialization.jsonObject(with: data) as? [String:Any] else { throw InstallerFailure.response }; return value
 }
-/// The signed Python protocol hashes compact, key-sorted, ASCII JSON (not Foundation slash escaping).
+/// Encodes compact ASCII JSON for the signed Python installer protocol.
+/// - Parameter value: A JSON value from an installer request, response, or manifest.
 func canonical(_ value: Any) throws -> Data {
-    let raw = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed])
-    guard let text = String(data: raw, encoding: .utf8) else { throw InstallerFailure.response }
-    return Data(text.utf16.map { $0 > 127 ? String(format: "\\u%04x", $0) : String(UnicodeScalar($0)!) }.joined().utf8)
+    func encode(_ value: Any) throws -> String {
+        if let object = value as? [String: Any] {
+            // Python compares Unicode code points. UTF-8 byte order preserves that ordering.
+            let entries = object.sorted { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }
+            let fields = try entries.map { key, value in
+                try encode(key) + ":" + encode(value)
+            }
+            return "{" + fields.joined(separator: ",") + "}"
+        }
+        if let array = value as? [Any] {
+            return "[" + (try array.map(encode).joined(separator: ",")) + "]"
+        }
+        let raw = try JSONSerialization.data(withJSONObject: value, options: [.withoutEscapingSlashes, .fragmentsAllowed])
+        let text = String(decoding: raw, as: UTF8.self)
+        guard raw.contains(where: { $0 >= 127 }) else { return text }
+        return text.utf16.map { $0 >= 127 ? String(format: "\\u%04x", $0) : String(UnicodeScalar($0)!) }.joined()
+    }
+    return Data(try encode(value).utf8)
 }
 func parseStatus(_ value: [String:Any], ticket: InstallerTicket) throws -> InstallerStatus {
     let states = ["running","cancel_requested","cancelled","needs_recovery","failed","completed"]

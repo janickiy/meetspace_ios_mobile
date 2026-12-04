@@ -38,6 +38,26 @@ import Testing
     #expect(key.fingerprint == "SHA256:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0")
 }
 
+@Test func installerCanonicalJSONMatchesPythonRunner() throws {
+    let value: [String: Any] = [
+        "dockerfiles": ["dockers/api/Dockerfile": [true, NSNull(), 2] as [Any]],
+        "dockerKeySha256": "abc",
+        "sourceFiles": [
+            "file2": "В",
+            "file10": "https://example.org/📦\u{007f}\t\n\u{0001}",
+            "File9": "x",
+            "\u{e000}": 0,
+            "📦": 1
+        ] as [String: Any]
+    ]
+    // Generated with canonical() and digest() from the signed Python runner.
+    let expected = #"{"dockerKeySha256":"abc","dockerfiles":{"dockers/api/Dockerfile":[true,null,2]},"sourceFiles":{"File9":"x","file10":"https://example.org/\ud83d\udce6\u007f\t\n\u0001","file2":"\u0412","\ue000":0,"\ud83d\udce6":1}}"#
+    let bytes = try canonical(value)
+    #expect(bytes == Data(expected.utf8))
+    #expect(sha(bytes) == "51ea315aa453d9490649613a03b951657549403645f48a6bc2a051576bedc3e5")
+    #expect(try canonical(object(Data(expected.utf8))) == bytes)
+}
+
 /// Opt-in, loopback-only SSH protocol fixture. It never runs an installation or any remote shell command.
 @Test(.enabled(if: ProcessInfo.processInfo.environment["MEETSPACE_SSH_FIXTURE"] == "1"))
 func installerNativeSSHHandshakePinningAndStdin() async throws {

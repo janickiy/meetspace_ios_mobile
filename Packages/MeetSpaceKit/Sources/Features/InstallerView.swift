@@ -610,14 +610,18 @@ private struct InstallerCheckboxStyle: ToggleStyle {
     /// - Parameter configuration: Подпись и состояние флажка SwiftUI.
     func makeBody(configuration: Configuration) -> some View {
         Button { configuration.isOn.toggle() } label: {
-            HStack(alignment: .top, spacing: 12) {
+            HStack(spacing: 12) {
                 RoundedRectangle(cornerRadius: 7)
                     .fill(configuration.isOn ? MSTheme.accent : MSTheme.surface)
                     .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(configuration.isOn ? MSTheme.accent : MSTheme.muted) }
                     .overlay {
                         if configuration.isOn { Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).foregroundStyle(MSTheme.surface) }
                     }.frame(width: 22, height: 22)
-                configuration.label.font(MSTheme.font(14)).lineSpacing(3).multilineTextAlignment(.leading)
+                configuration.label
+                    .font(MSTheme.font(14))
+                    .lineSpacing(3)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }.frame(maxWidth: .infinity, minHeight: 48, alignment: .leading).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
