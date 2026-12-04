@@ -131,12 +131,37 @@ import UIKit
         XCTAssertTrue(app.switches["installer.trust"].waitForExistence(timeout: 10))
         capture(app, name: "beta-installer-fingerprint")
         toggle("installer.trust"); tap("installer.trustContinue")
-        fill("installer.password", "12345678", secure: true)
+        let sshPassword = "12345678"
+        let passwordVisibility = app.buttons["installer.passwordVisibility"]
+        fill("installer.password", sshPassword, secure: true)
+        XCTAssertEqual(passwordVisibility.label, "Показать пароль SSH")
+        tap("installer.passwordVisibility")
+        let visiblePassword = app.textFields["installer.password"]
+        XCTAssertTrue(visiblePassword.waitForExistence(timeout: 5))
+        XCTAssertEqual(visiblePassword.value as? String, sshPassword)
+        XCTAssertEqual(passwordVisibility.label, "Скрыть пароль SSH")
+        tap("installer.passwordVisibility")
+        let maskedPassword = app.secureTextFields["installer.password"]
+        XCTAssertTrue(maskedPassword.waitForExistence(timeout: 5))
+        XCTAssertFalse(visiblePassword.exists)
+        XCTAssertEqual((maskedPassword.value as? String)?.count, sshPassword.count)
+        XCTAssertNotEqual(maskedPassword.value as? String, sshPassword)
         capture(app, name: "beta-installer-access")
         tap("installer.authenticate")
         XCTAssertTrue(app.buttons["installer.optionsNext"].waitForExistence(timeout: 10))
         capture(app, name: "beta-installer-diagnostics")
-        tap("installer.optionsNext")
+        let systemResult = app.descendants(matching: .any)["installer.diagnostic.distro"].firstMatch
+        show(systemResult)
+        XCTAssertTrue(systemResult.label.contains("Операционная система"))
+        XCTAssertTrue(systemResult.label.contains("Ubuntu 24.04"))
+        XCTAssertTrue(systemResult.label.contains("PASS"))
+        capture(app, name: "beta-installer-diagnostics-statuses")
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            checkOrientations(app, screen: "installer-diagnostics") { _ in show(systemResult) }
+            // Сохраняем исходную ориентацию для последующих шагов с клавиатурой.
+            XCUIDevice.shared.orientation = .portrait
+        }
+        tap("installer.optionsNext", towardTop: true)
         XCTAssertTrue(app.textFields["installer.installDomain"].waitForExistence(timeout: 10))
         capture(app, name: "beta-installer-options")
         tap("installer.getPlan")

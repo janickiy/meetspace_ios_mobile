@@ -37,7 +37,7 @@ struct InstallerView: View {
                                 Button("Отменить проверку") { model.cancelLocalOperation() }
                                     .buttonStyle(InstallerButtonStyle(primary: false))
                             }
-                        } else { content }
+                        } else { content(wide: wide) }
                     }
                     .frame(maxWidth: geometry.size.width < 760 ? 560 : 648, alignment: .leading)
                     .padding(.horizontal, wide ? min(56, geometry.size.width * 0.04) : geometry.size.width >= 760 ? 24 : 20).padding(.top, 20).padding(.bottom, 28)
@@ -118,7 +118,7 @@ struct InstallerView: View {
         }.padding(.bottom, 12)
     }
 
-    @ViewBuilder private var content: some View {
+    @ViewBuilder private func content(wide: Bool) -> some View {
         switch model.step {
         case .server:
             heading("СОБСТВЕННАЯ ИНФРАСТРУКТУРА", "Начнём с сервера.", "Нужен отдельный удалённый Linux VPS с публичным IP-адресом.")
@@ -172,29 +172,17 @@ struct InstallerView: View {
                 if !model.privateKey.isEmpty { Label("Ключ загружен в память", systemImage: "checkmark.circle"); Button("Удалить ключ") { model.privateKey = "" } }
                 secret("Парольная фраза ключа", $model.passphrase, "installer.passphrase")
                 note("OpenSSH Ed25519, до 256 КиБ. Файл и парольная фраза не сохраняются.")
-            } else { secret("Пароль SSH", $model.password, "installer.password") }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    inputLabel("Пароль SSH")
+                    InstallerSSHPasswordField(password: $model.password)
+                }
+            }
             action(model.ticket == nil ? "Проверить сервер" : "Восстановить наблюдение", id: "installer.authenticate") { model.authenticate() }
             note("Нужны Python 3 и root либо sudo без запроса пароля. Проверка не устанавливает программы.")
             if model.ticket != nil { Button("Проверить задание и получить план") { model.refreshMissingPlan() }.buttonStyle(InstallerButtonStyle(primary: false)) }
         case .preflight:
-            heading("ПЕРЕД УСТАНОВКОЙ", "Диагностика VPS.", "Ознакомьтесь с результатами проверки сервера.")
-            endpoint
-            action("Подготовить план установки", id: "installer.optionsNext") { model.step = .options }
-            note("План установки повторно проверит ресурсы, DNS, порты и существующие данные. Firewall и внешнюю доступность портов проверьте в панели VPS.")
-            sectionCard {
-                sectionTitle("Проверка сервера")
-                ForEach(diagnostics, id: \.0) { row in
-                    Divider()
-                    Label {
-                        VStack(alignment: .leading, spacing: 5) {
-                            fieldTitle(row.0)
-                            note(row.1)
-                        }
-                    } icon: {
-                        Image(systemName: "info.circle").foregroundStyle(MSTheme.muted)
-                    }
-                }
-            }
+            preflight(wide: wide)
         case .options:
             heading("ПАРАМЕТРЫ УСТАНОВКИ", "Подготовим пространство.", "Выберите способ установки и параметры сервера. Сначала покажем план изменений.")
             VStack(alignment: .leading, spacing: 12) {
@@ -364,12 +352,13 @@ struct InstallerView: View {
     ///   - step: Подпись номера шага.
     ///   - title: Название шага.
     ///   - subtitle: Пояснение к шагу.
-    private func heading(_ step: String, _ title: String, _ subtitle: String) -> some View {
+    ///   - titleSize: Базовый размер заголовка.
+    private func heading(_ step: String, _ title: String, _ subtitle: String, titleSize: CGFloat = 28) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(step).font(MSTheme.font(12, weight: .semibold, relativeTo: .caption))
                 .tracking(1.2).lineSpacing(kickerLeading).padding(.vertical, kickerLeading / 2)
                 .foregroundStyle(MSTheme.muted)
-            Text(title).font(MSTheme.font(28, weight: .semibold, relativeTo: .title)).tracking(-0.8)
+            Text(title).font(MSTheme.font(titleSize, weight: .semibold, relativeTo: .title)).tracking(-0.8)
                 .padding(.bottom, 2).accessibilityAddTraits(.isHeader)
             Text(subtitle).font(MSTheme.font(16)).lineSpacing(subtitleLeading)
                 .padding(.vertical, subtitleLeading / 2).foregroundStyle(MSTheme.muted)
@@ -496,32 +485,92 @@ struct InstallerView: View {
         }
     }
     private var phaseNames: [String] { ["Docker, Compose и Buildx", "Проверка исходников", "Подготовка образов", "Конфигурация и секреты", "База, очередь и хранилище", "Резервная копия", "Миграции БД", "HTTPS и сертификат", "Запуск MeetSpace", "Проверка готовности"] }
-    private var diagnostics: [(String, String)] {
-        let facts = model.facts
-        let system = "\(facts["distro"] ?? "unknown") \(facts["distro_version"] ?? "")"
-        var rows: [(String, String)] = [("Операционная система", system)]
-        let fields: [(String, String)] = [
-            ("Архитектура", "arch"), ("Процессор", "cpu"), ("Оперативная память, КиБ", "ram_kib"),
-            ("Свободный диск, КиБ", "disk_kib"), ("Права пользователя", "sudo"),
-            ("Docker", "docker"), ("Доступ к Docker daemon", "docker_access"),
-            ("Docker Compose", "compose"), ("Существующая установка", "existing_paths")
-        ]
-        for (title, key) in fields { rows.append((title, facts[key] ?? "unknown")) }
-        let portsKnown = facts["ports_known"] == "yes"
-        for port in [80, 443, 3478, 5349, 50010] {
-            let value = portsKnown ? facts["tcp_\(port)"] ?? "unknown" : "unknown"
-            rows.append(("TCP \(port)", value))
+    /// Показывает результаты диагностики и доступные действия перед подготовкой плана.
+    /// - Parameter wide: Используется ли двухколоночная компоновка мастера.
+    private func preflight(wide: Bool) -> some View {
+        let report = InstallerDiagnostics(facts: model.facts, publicIPv4: model.host, domain: model.domain)
+        let title = report.hasBlockers ? "Проверим ограничения." : "Всё по плану."
+        return VStack(alignment: .leading, spacing: 20) {
+            heading("ПЕРЕД УСТАНОВКОЙ", title, "Ознакомьтесь с результатами диагностики сервера.", titleSize: wide ? 32 : 28)
+                .padding(.bottom, 4)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(model.host).font(.system(.body, design: .monospaced))
+                    .accessibilityLabel("Адрес сервера \(model.host)")
+                note("SSH-порт \(model.port)")
+            }
+            action("Подготовить план установки", id: "installer.optionsNext") { model.step = .options }
+            InstallerDiagnosticNotice(
+                text: "План установки ещё не создан. Изменения на сервере не выполнялись.",
+                danger: false
+            )
+            if report.hasBlockers {
+                InstallerDiagnosticNotice(
+                    text: "Обнаружены препятствия. Устраните их и повторите проверку перед установкой.",
+                    danger: true
+                )
+            } else {
+                note("Предупреждения и неизвестные параметры требуют внимания перед установкой.")
+            }
+            InstallerDiagnosticList(rows: report.rows, wide: wide)
+            Button("Повторить проверку") { _ = model.goBack() }
+                .buttonStyle(InstallerButtonStyle(primary: false))
+                .accessibilityIdentifier("installer.repeatCheck")
         }
-        for port in [3478, 50010] {
-            let value = portsKnown ? facts["udp_\(port)"] ?? "unknown" : "unknown"
-            rows.append(("UDP \(port)", value))
+    }
+}
+
+private struct InstallerSSHPasswordField: View {
+    private enum Input: Hashable { case masked, visible }
+
+    @Binding var password: String
+    @Environment(\.scenePhase) private var phase
+    @FocusState private var focusedInput: Input?
+    @State private var isVisible = false
+    @State private var restoreFocus = false
+
+    var body: some View {
+        Group {
+            if isVisible {
+                TextField("Пароль SSH", text: $password)
+                    .focused($focusedInput, equals: .visible)
+            } else {
+                SecureField("Пароль SSH", text: $password)
+                    .focused($focusedInput, equals: .masked)
+            }
         }
-        let relay = portsKnown ? "Занятых портов: \(facts["udp_relay_busy"] ?? "unknown")" : "unknown"
-        rows.append(("UDP 49160–49259", relay))
-        rows.append(("DNS", facts["dns_domain"] ?? "unknown"))
-        rows.append(("TLS", "Будет проверен при установке HTTPS"))
-        rows.append(("Firewall", facts["firewall"] ?? "unknown"))
-        return rows
+        .autocorrectionDisabled()
+        #if os(iOS)
+        .textInputAutocapitalization(.never)
+        #endif
+        .accessibilityIdentifier("installer.password")
+        .padding(.trailing, 44)
+        .modifier(InstallerInputStyle())
+        .overlay(alignment: .trailing) {
+            Button {
+                restoreFocus = focusedInput != nil
+                isVisible.toggle()
+            } label: {
+                Image(systemName: isVisible ? "eye.slash" : "eye")
+                    .font(.system(size: 18))
+                    .foregroundStyle(MSTheme.muted)
+                    .frame(width: 48, height: 48)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isVisible ? Text("Скрыть пароль SSH") : Text("Показать пароль SSH"))
+            .accessibilityIdentifier("installer.passwordVisibility")
+        }
+        .task(id: isVisible) {
+            guard restoreFocus, phase == .active else { return }
+            restoreFocus = false
+            focusedInput = isVisible ? .visible : .masked
+        }
+        .onChange(of: phase) { _, value in
+            guard value != .active else { return }
+            restoreFocus = false
+            focusedInput = nil
+            isVisible = false
+        }
     }
 }
 
