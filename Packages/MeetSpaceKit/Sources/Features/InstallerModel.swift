@@ -35,7 +35,6 @@ import MeetSpaceInstaller
     @ObservationIgnored private let repository: InstallerRepository
     @ObservationIgnored private var credentials: InstallerCredentials?
     @ObservationIgnored private var operation: Task<Void,Never>?
-    @ObservationIgnored private var poll: Task<Void,Never>?
     @ObservationIgnored private var epoch = UUID()
     @ObservationIgnored private var accessExpiry: Date?
     /// Создаёт модель мастера установки с указанным или стандартным репозиторием.
@@ -100,10 +99,15 @@ import MeetSpaceInstaller
             stale = true; step = .progress
         } } catch { self.error = "Не удалось прочитать сохранённое задание установки." }
     }
-    /// Запускает один шаг установки, управляя индикатором занятости и ошибками.
-    /// - Parameter body: Асинхронная операция текущего шага.
-    private func run(_ body: @escaping @MainActor () async throws -> Void) {
-        guard !busy else { return }; poll?.cancel(); busy = true; error = nil
+    /// Запускает шаг установки. Явное действие может заменить фоновый запрос статуса.
+    /// - Parameters:
+    ///   - background: Выполнить операцию, сохранив текущий экран доступным.
+    ///   - body: Асинхронная операция текущего шага.
+    private func run(background: Bool = false, _ body: @escaping @MainActor () async throws -> Void) {
+        guard !busy, !background || operation == nil else { return }
+        operation?.cancel()
+        busy = !background
+        error = nil
         let current = UUID(); epoch = current
         operation = Task { [weak self] in
             do { try await body() }
@@ -149,8 +153,7 @@ import MeetSpaceInstaller
             credentials = usePrivateKey ? .privateKey(privateKey, passphrase: passphrase) : .password(password)
             password = ""; privateKey = ""; passphrase = ""; accessExpiry = Date().addingTimeInterval(600)
             if let ticket {
-                status = try await repository.control("status", ticket: ticket, credentials: access()); try Task.checkCancellation()
-                stale = false; step = status?.state == "completed" ? .complete : .progress
+                try await updateStatus("status", ticket: ticket, credentials: access())
             } else {
                 facts = try await repository.preflight(endpoint, credentials: access(), key: key, domain: domain); try Task.checkCancellation()
                 options.domain = domain
@@ -191,8 +194,26 @@ import MeetSpaceInstaller
     public func control(_ action: String) {
         guard let ticket else { return }
         run { [self] in
-            status = try await repository.control(action, ticket: ticket, credentials: access()); try Task.checkCancellation()
-            stale = false; step = status?.state == "completed" ? .complete : .progress
+            try await updateStatus(action, ticket: ticket, credentials: access())
+        }
+    }
+    /// Обновляет прогресс по ответу сервера, если запрос ещё актуален.
+    /// - Parameters:
+    ///   - action: Команда просмотра, остановки или продолжения установки.
+    ///   - ticket: Данные текущего задания.
+    ///   - credentials: Данные доступа к SSH-серверу.
+    private func updateStatus(_ action: String, ticket: InstallerTicket, credentials: InstallerCredentials) async throws {
+        let latest = try await repository.control(action, ticket: ticket, credentials: credentials)
+        try Task.checkCancellation()
+        status = latest
+        stale = false
+        step = latest.state == "completed" ? .complete : .progress
+    }
+    /// Проверяет активное задание в фоне, сохраняя видимым последний полученный прогресс.
+    func pollStatusIfNeeded() {
+        guard step == .progress, !stale, status?.terminal == false, let ticket, let credentials else { return }
+        run(background: true) { [self] in
+            try await updateStatus("status", ticket: ticket, credentials: credentials)
         }
     }
     /// Периодически запрашивает статус активного задания, пока открыт шаг выполнения.
@@ -200,7 +221,7 @@ import MeetSpaceInstaller
         while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(3))
             guard !Task.isCancelled else { return }
-            if step == .progress, !busy, !stale, status?.terminal == false, credentials != nil { control("status") }
+            pollStatusIfNeeded()
         }
     }
     /// Запрашивает новый план и проверяет, успел ли сервер создать задание установки.
@@ -227,7 +248,7 @@ import MeetSpaceInstaller
     /// Отменяет локальную операцию, очищает секреты и помечает состояние сохранённого задания для сверки.
     public func cancelLocalOperation() { epoch = UUID(); operation?.cancel(); operation = nil; busy = false; clearSecrets(); stale = ticket != nil }
     /// Прекращает локальную работу мастера и опрос состояния задания.
-    public func detach() { cancelLocalOperation(); poll?.cancel(); poll = nil }
+    public func detach() { cancelLocalOperation() }
     /// Удаляет введённые пароли, приватный ключ и временные данные SSH из модели.
     private func clearSecrets() { credentials = nil; password = ""; privateKey = ""; passphrase = ""; adminPassword = ""; adminRepeat = ""; smtpPassword = ""; accessExpiry = nil }
     /// Убирает сведения о завершённой установке из хранилища и очищает секреты.
