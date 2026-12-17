@@ -93,7 +93,8 @@ public actor InstallerRepository {
         }
         // A probe that predates SNI can omit the entire group, never one of its fields.
         if values["amnezia_sni"] != nil || values["tcp_19443"] != nil || values["tcp_19444"] != nil {
-            guard let sni = values["amnezia_sni"], ["yes", "no", "firewall", "unavailable"].contains(sni),
+            guard let sni = values["amnezia_sni"],
+                  ["yes", "no", "missing_nft", "docker_inactive", "firewall", "unavailable"].contains(sni),
                   let frontend = values["tcp_19443"], ["busy", "free"].contains(frontend),
                   let loopback = values["tcp_19444"], ["busy", "free"].contains(loopback),
                   sni == "no" || values["nginx_shared"] != "yes" else {
@@ -235,6 +236,10 @@ public func installerErrorMessage(_ code: String) -> String {
         "Контейнер Amnezia или его порт изменился. Получите и проверьте новый план установки."
     case "SNI_UNAVAILABLE":
         "Не удалось настроить общий порт 443. Проверьте, что публичный IPv4 назначен серверу и доступны Docker, systemd и nftables."
+    case "SNI_NFT_INSTALL_FAILED":
+        "Не удалось установить пакет nftables. Проверьте работу APT и доступ к репозиториям Ubuntu на VPS, затем повторите попытку."
+    case "SNI_NFT_UNAVAILABLE":
+        "Не удалось проверить правила nftables. Проверьте права на чтение правил и поддержку nftables в ядре VPS."
     case "SNI_FIREWALL":
         "Межсетевой экран VPS может заблокировать доступ к VPN после перенаправления TCP 443. Нужна ручная проверка правил INPUT. Установщик не меняет политику межсетевого экрана."
     case "SNI_CONFLICT":

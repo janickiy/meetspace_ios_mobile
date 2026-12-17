@@ -31,32 +31,56 @@ if command -v ss >/dev/null 2>&1 && tcp_rows=$(limited ss -H -ltnp 2>/dev/null) 
   emit ports_known yes
   tcp_ports=$(printf '%s\n' "$tcp_rows" | awk '{p=$4; sub(/^.*:/,"",p); if(p ~ /^[0-9]+$/) print p}')
   udp_ports=$(printf '%s\n' "$udp_rows" | awk '{p=$4; sub(/^.*:/,"",p); if(p ~ /^[0-9]+$/) print p}')
-else emit ports_known no; fi
+else tcp_rows=''; emit ports_known no; fi
 nginx_shared=no
 if limited systemctl is-active --quiet nginx && [ "$uid" != 0 ]; then
   privileged_rows=$(limited sudo -n ss -H -ltnp 2>/dev/null) && tcp_rows="$privileged_rows"
 fi
 if limited systemctl is-active --quiet nginx && printf '%s\n' "${tcp_rows:-}" | awk '
-  { p=$4; sub(/^.*:/,"",p); if (p==80 || p==443) {found=1; if ($0 !~ /"nginx",pid=/) foreign=1} }
+  { p=$4; sub(/^.*:/,"",p); if (p==80 || p==443) {found=1; if (!gsub(/\("nginx",pid=[0-9]+[,)]/,"") || /\("[^"]+",pid=/) foreign=1} }
   END { exit !(found && !foreign) }'; then
   nginx_shared=yes
 fi
 emit nginx_shared "$nginx_shared"
+# Detect missing tooling without installing packages or touching firewall rules.
+# INPUT DROP must take precedence even when nft is not installed yet.
+sni_prerequisites() {
+  if limited systemctl is-active --quiet docker.service >/dev/null 2>&1; then :
+  else
+    case $? in 124|125|126|127) echo unavailable ;; *) echo docker_inactive ;; esac
+    return
+  fi
+  if command -v iptables >/dev/null 2>&1; then
+    policy=$(limited iptables -S INPUT 2>/dev/null) || { echo unavailable; return; }
+    if printf '%s\n' "$policy" | grep -qx -- '-P INPUT DROP'; then echo firewall; return; fi
+    printf '%s\n' "$policy" | grep -qx -- '-P INPUT ACCEPT' || { echo unavailable; return; }
+  fi
+  if ! command -v nft >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then echo missing_nft; else echo unavailable; fi
+    return
+  fi
+  # Match the signed runner, including native inet chains invisible to iptables.
+  chains=$(limited nft -j list chains 2>/dev/null) || { echo unavailable; return; }
+  printf '%s\n' "$chains" | limited python3 -c '
+import json, sys
+items = json.load(sys.stdin)["nftables"]
+if not isinstance(items, list):
+    sys.exit(1)
+blocked = any(chain.get("family") in ("ip", "inet") and chain.get("hook") == "input"
+              and chain.get("policy") == "drop" for chain in (item.get("chain", {}) for item in items))
+print("firewall" if blocked else "yes")
+' 2>/dev/null || echo unavailable
+}
 # Do not read a container's environment or secrets. Only the known, running
 # Amnezia deployment with a published IPv4 TCP socket is a candidate.
 amnezia_sni=no
 if [ "$nginx_shared" = no ] && printf '%s\n' "${tcp_rows:-}" | awk '
-  $4 ~ /:443$/ { if ($4=="0.0.0.0:443") found=1; if ($0 !~ /"docker-proxy",pid=/) foreign=1 }
+  $4 ~ /:443$/ { if ($4=="0.0.0.0:443") found=1; if (!gsub(/\("docker-proxy",pid=[0-9]+[,)]/,"") || /\("[^"]+",pid=/) foreign=1 }
   END { exit !(found && !foreign) }' &&
-  limited docker inspect --type container --format '{{.Name}} {{.State.Running}} {{range $k, $rows := .NetworkSettings.Ports}}{{range $rows}}{{printf "%s=%s:%s " $k .HostIp .HostPort}}{{end}}{{end}}' amnezia-xray 2>/dev/null |
+  amnezia=$(limited docker inspect --type container --format '{{.Name}} {{.State.Running}} {{range $k, $rows := .NetworkSettings.Ports}}{{range $rows}}{{printf "%s=%s:%s " $k .HostIp .HostPort}}{{end}}{{end}}' amnezia-xray 2>/dev/null) &&
+  printf '%s\n' "$amnezia" |
     grep -Eq '^/amnezia-xray true (.* )?[0-9]+/tcp=0\.0\.0\.0:443( |$)'; then
-  if ! limited systemctl is-active --quiet docker.service || ! limited nft list tables >/dev/null 2>&1; then
-    amnezia_sni=unavailable
-  elif limited iptables -S INPUT 2>/dev/null | grep -qx -- '-P INPUT DROP'; then
-    amnezia_sni=firewall
-  else
-    amnezia_sni=yes
-  fi
+  amnezia_sni=$(sni_prerequisites)
 fi
 emit amnezia_sni "$amnezia_sni"
 for p in 80 443 3478 5349 50010 19080 19443 19444; do

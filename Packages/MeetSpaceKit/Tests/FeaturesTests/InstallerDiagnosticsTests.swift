@@ -145,10 +145,24 @@ struct InstallerDiagnosticsTests {
         for id in ["tcp_80", "tcp_19443", "tcp_19444"] { #expect(rows[id]?.status == .pass) }
     }
 
-    @Test(arguments: ["tcp_80", "tcp_19443", "tcp_19444"])
-    func amneziaRequiresVerifiedFreePorts(_ id: String) {
+    @Test func missingNftablesAllowsPlanningWithExplicitInstallationNotice() {
+        var facts = amneziaFacts
+        facts["amnezia_sni"] = "missing_nft"
+        let report = InstallerDiagnostics(facts: facts, publicIPv4: "203.0.113.10", domain: "team.example.org")
+        let rows = Dictionary(uniqueKeysWithValues: report.rows.map { ($0.id, $0) })
+        #expect(!report.hasBlockers)
+        #expect(rows["tcp_443"]?.status == .warning)
+        for token in ["team.example.org", "SNI", "nftables не установлен", "только с вашего согласия"] {
+            #expect(rows["tcp_443"]?.detail.contains(token) == true)
+        }
+        for id in ["tcp_80", "tcp_19443", "tcp_19444"] { #expect(rows[id]?.status == .pass) }
+    }
+
+    @Test(arguments: ["tcp_80", "tcp_19443", "tcp_19444"], ["yes", "missing_nft"])
+    func amneziaRequiresVerifiedFreePorts(_ id: String, _ mode: String) {
         for value in ["busy", "unknown"] {
             var facts = amneziaFacts
+            facts["amnezia_sni"] = mode
             facts[id] = value
             let report = InstallerDiagnostics(facts: facts, publicIPv4: "203.0.113.10", domain: "team.example.org")
             let rows = Dictionary(uniqueKeysWithValues: report.rows.map { ($0.id, $0) })
@@ -158,14 +172,19 @@ struct InstallerDiagnosticsTests {
         }
     }
 
-    @Test(arguments: ["unavailable", "firewall"])
+    @Test(arguments: ["unavailable", "firewall", "docker_inactive"])
     func amneziaExplainsMissingPrerequisite(_ issue: String) {
         var facts = amneziaFacts
         facts["amnezia_sni"] = issue
         let report = InstallerDiagnostics(facts: facts, publicIPv4: "203.0.113.10", domain: "team.example.org")
         let row = report.rows.first { $0.id == "tcp_443" }
         #expect(row?.status == .blocked)
-        #expect(row?.detail.contains(issue == "firewall" ? "INPUT" : "nftables") == true)
+        let detail = switch issue {
+        case "firewall": "INPUT"
+        case "docker_inactive": "Служба Docker неактивна"
+        default: "Не удалось прочитать правила nftables"
+        }
+        #expect(row?.detail.contains(detail) == true)
     }
 
     @Test func unverifiedAmneziaAndUnknownSocketInformationDoNotPermitSharing() {

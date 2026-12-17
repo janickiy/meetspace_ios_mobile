@@ -51,7 +51,8 @@ import MeetSpaceInstaller
             defaults.removePersistentDomain(forName: "meetspace.installer.ui-fixture")
             let sharedNginx = ProcessInfo.processInfo.arguments.contains("-installer-shared-nginx")
             let amneziaSNI = ProcessInfo.processInfo.arguments.contains("-installer-amnezia-sni")
-            let transport = InstallerFixtureTransport(sharedNginx: sharedNginx, amneziaSNI: amneziaSNI)
+            let missingNft = amneziaSNI && ProcessInfo.processInfo.arguments.contains("-installer-missing-nft")
+            let transport = InstallerFixtureTransport(sharedNginx: sharedNginx, amneziaSNI: amneziaSNI, missingNft: missingNft)
             self.repository = InstallerRepository(transport: transport, defaults: defaults)
             // The SNI UI test exercises consent independently of the system password keyboard.
             if amneziaSNI {

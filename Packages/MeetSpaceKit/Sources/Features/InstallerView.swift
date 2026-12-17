@@ -244,7 +244,7 @@ struct InstallerView: View {
                         .font(MSTheme.font(14)).foregroundStyle(MSTheme.muted)
                 }
                 if let port = plan.amneziaSNIPort {
-                    amneziaPlan(domain: plan.options.domain, port: port)
+                    amneziaPlan(domain: plan.options.domain, port: port, requiresNftables: plan.requiresNftables)
                 }
                 sectionCard {
                     sectionTitle("Доступ к административной панели")
@@ -259,8 +259,10 @@ struct InstallerView: View {
                     consent("Принимаю условия Let's Encrypt", $model.acmeConfirmed, id: "installer.confirmACME")
                     Link("Условия Let's Encrypt", destination: URL(string: "https://letsencrypt.org/repository/")!)
                     if plan.amneziaSNIPort != nil {
-                        consent("Разрешаю добавить службу SNI и правила nftables на VPS. При переключении возможен краткий перерыв в работе VPN.",
-                                $model.amneziaSNIConfirmed, id: "installer.confirmAmneziaSNI")
+                        let title = plan.requiresNftables
+                            ? "Разрешаю установить пакет nftables без запуска его службы, добавить службу SNI и применить правила после проверки. При переключении возможен краткий перерыв в работе VPN."
+                            : "Разрешаю добавить службу SNI и правила nftables на VPS. При переключении возможен краткий перерыв в работе VPN."
+                        consent(title, $model.amneziaSNIConfirmed, id: "installer.confirmAmneziaSNI")
                     }
                     consent("Я проверил план и разрешаю изменения на VPS", $model.planConfirmed, id: "installer.confirmPlan")
                 }
@@ -330,11 +332,15 @@ struct InstallerView: View {
         }
     }
 
-    private func amneziaPlan(domain: String, port: Int) -> some View {
+    private func amneziaPlan(domain: String, port: Int, requiresNftables: Bool) -> some View {
         sectionCard {
             sectionTitle("Совместная работа с Amnezia")
             note("На порту TCP 443 MeetSpace получит только подключения по IPv4 с именем \(domain) в SNI. Остальные подключения TCP 443 и весь трафик UDP 443 останутся у Amnezia.")
                 .accessibilityIdentifier("installer.amneziaNotice")
+            if requiresNftables {
+                note("После вашего согласия установщик добавит пакет nftables без запуска службы nftables. Перед переключением трафика он проверит правила, чтобы сохранить доступ к VPN.")
+                    .accessibilityIdentifier("installer.nftablesNotice")
+            }
             note("Установщик добавит на VPS отдельную службу и правила nftables. Порт TCP \(port) будет принимать только перенаправления с TCP 443.")
             planDetail("Внутренний адрес MeetSpace", "127.0.0.1:19444")
             note("Для VPN укажите другое имя SNI, отличное от \(domain). При подключении по TCP 443 оба сервиса будут видеть IP-адрес прокси вместо исходного IP-адреса клиента.")

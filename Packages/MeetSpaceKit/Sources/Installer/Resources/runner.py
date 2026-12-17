@@ -363,10 +363,13 @@ def manifest_for_plan(recipe, plan):
             options = plan.get("options", {})
             if (options.get("allowAmneziaSNI") is not True
                     or options.get("admin", {}).get("httpsPort") in (SNI_FRONT, SNI_HTTPS)
-                    or ingress != sni_ingress(ingress.get("containerID"))):
+                    or ingress != sni_ingress(ingress.get("containerID"), install_nft=ingress.get("installNftables") is True)):
                 fail("PLAN_CHANGED")
         elif ingress != {"mode": "nginx", "loopbackPort": NGINX_LOOPBACK_PORT}:
             fail("PLAN_CHANGED")
+    actions = plan.get("actions", [])
+    if not isinstance(actions, list) or actions.count("install-nftables") != int(plan.get("ingress", {}).get("installNftables") is True):
+        fail("PLAN_CHANGED")
     if "sourceLock" in plan:
         if plan.get("recipeSha256") != digest(canonical(recipe)):
             fail("PLAN_CHANGED")
@@ -1112,10 +1115,13 @@ def check_nginx_domain(options, *, installed=False):
         fail("NGINX_SHARED_UNAVAILABLE")
 
 
-def sni_ingress(identifier):
+def sni_ingress(identifier, *, install_nft=False):
     if not isinstance(identifier, str) or not re.fullmatch(r"[a-f0-9]{64}", identifier):
         fail("PLAN_CHANGED")
-    return {"mode": "amnezia-sni", "frontendPort": SNI_FRONT, "loopbackPort": SNI_HTTPS, "containerID": identifier}
+    ingress = {"mode": "amnezia-sni", "frontendPort": SNI_FRONT, "loopbackPort": SNI_HTTPS, "containerID": identifier}
+    if install_nft:
+        ingress["installNftables"] = True
+    return ingress
 
 
 def sni_nginx_config(domain, public_ip):
@@ -1199,7 +1205,7 @@ def sni_listeners():
     return "0.0.0.0:443" in listeners
 
 
-def check_sni_host(options):
+def check_sni_host(options, *, allow_missing_nft=False):
     ip = options["publicIpv4"]
     addresses = run(["ip", "-o", "-4", "addr", "show"], capture=True, code="SNI_UNAVAILABLE")
     if ip not in re.findall(r"\binet ([0-9.]+)/", addresses.decode("ascii", "replace")):
@@ -1207,30 +1213,46 @@ def check_sni_host(options):
     if options.get("admin", {}).get("httpsPort") in (SNI_FRONT, SNI_HTTPS):
         fail("INVALID_ADMIN")
     run(["systemctl", "is-active", "--quiet", "docker.service"], code="SNI_UNAVAILABLE")
-    # An ACCEPT in our own chain cannot override a later INPUT policy. Do
-    # not risk a working VPN on hosts with restrictive nftables/UFW rules.
-    chains = strict_json(run(["nft", "-j", "list", "chains"], capture=True, code="SNI_UNAVAILABLE"))
-    if not isinstance(chains.get("nftables"), list):
-        fail("SNI_UNAVAILABLE")
-    for item in chains["nftables"]:
-        chain = item.get("chain", {})
-        if (chain.get("family") in ("ip", "inet") and chain.get("hook") == "input"
-                and chain.get("policy") == "drop"):
-            fail("SNI_FIREWALL")
     if shutil.which("iptables"):
         policy = run(["iptables", "-S", "INPUT"], capture=True, code="SNI_UNAVAILABLE")
         if b"-P INPUT DROP" in policy.splitlines():
             fail("SNI_FIREWALL")
+        if b"-P INPUT ACCEPT" not in policy.splitlines():
+            fail("SNI_NFT_UNAVAILABLE")
+    # Only a missing executable may defer the nft checks until approved apply.
+    # An installed but unusable nft must never be treated as a missing package.
+    if not shutil.which("nft"):
+        if allow_missing_nft and shutil.which("apt-get"):
+            return False
+        fail("SNI_NFT_UNAVAILABLE")
+    # An ACCEPT in our own chain cannot override a later INPUT policy. Do
+    # not risk a working VPN on hosts with restrictive nftables/UFW rules.
+    try:
+        chains = strict_json(run(["nft", "-j", "list", "chains"], capture=True, code="SNI_NFT_UNAVAILABLE"))
+    except InstallError:
+        fail("SNI_NFT_UNAVAILABLE")
+    if not isinstance(chains.get("nftables"), list):
+        fail("SNI_NFT_UNAVAILABLE")
+    for item in chains["nftables"]:
+        if not isinstance(item, dict) or not isinstance(item.get("chain", {}), dict):
+            fail("SNI_NFT_UNAVAILABLE")
+        chain = item.get("chain", {})
+        if (chain.get("family") in ("ip", "inet") and chain.get("hook") == "input"
+                and chain.get("policy") == "drop"):
+            fail("SNI_FIREWALL")
+    return True
 
 
-def detect_amnezia(options):
+def detect_amnezia(options, *, allow_missing_nft=False):
     if not sni_listeners():
         fail("PORT_OCCUPIED")
     identifier = amnezia_container()
-    check_sni_host(options)
+    nft_ready = check_sni_host(options, allow_missing_nft=allow_missing_nft)
     unit = run(["systemctl", "show", "-p", "LoadState", "--value", SNI_UNIT.name], capture=True, code="SNI_UNAVAILABLE")
     if unit.strip() != b"not-found" or SNI_UNIT.exists() or SNI_UNIT.is_symlink():
         fail("SNI_CONFLICT")
+    if not nft_ready:
+        return sni_ingress(identifier, install_nft=True)
     # nft --check validates the complete transaction without committing any rule.
     ip = options["publicIpv4"]
     rules = sni_nft_guard(ip, str(uuid.uuid4())) + sni_nft_routes(ip)
@@ -1368,7 +1390,7 @@ def detect_ingress(options):
             return None
     except InstallError as error:
         if error.code == "PORT_OCCUPIED" and options.get("allowAmneziaSNI"):
-            return detect_amnezia(options)
+            return detect_amnezia(options, allow_missing_nft=True)
         raise
     if options.get("allowSharedNginx") is False or ("allowAmneziaSNI" in options and not options.get("allowSharedNginx")):
         fail("PORT_OCCUPIED")
@@ -1515,6 +1537,8 @@ def create_plan(options, manifest, *, issued_at=None, source_lock=None, image_lo
     if ingress:
         plan["ingress"] = ingress
         if ingress["mode"] == "amnezia-sni":
+            if ingress.get("installNftables"):
+                plan["actions"].insert(0, "install-nftables")
             plan["actions"].insert(-1, "share-tcp-443-amnezia-sni")
             plan["warnings"].extend(["sni-distinct-hostnames-required", "sni-tcp-peer-address-changes"])
         else:
@@ -1913,10 +1937,32 @@ class Worker:
                     "--env-file", str(self.env_file), "-f", str(self.compose_file), *args],
                    capture=capture, timeout=timeout, code=code, data=data, stdin=stdin)
 
+    def prepare_sni_nftables(self):
+        ingress = self.plan.get("ingress", {})
+        if not self.amnezia_sni or ingress.get("installNftables") is not True:
+            return
+        # A resumed job may already have the package. Recheck the approved
+        # container before apt and again before continuing with any other work.
+        current = detect_amnezia(self.options, allow_missing_nft=True)
+        if current["containerID"] != ingress["containerID"]:
+            fail("AMNEZIA_CHANGED")
+        if current.get("installNftables"):
+            apt = ["apt-get", "-o", "DPkg::Lock::Timeout=120"]
+            env = dict(SAFE_ENV, NEEDRESTART_MODE="l")
+            run([*apt, "update", "-qq"], timeout=600, env=env, code="SNI_NFT_INSTALL_FAILED")
+            # Only install the client. Never enable/reload nftables.service:
+            # the distribution ruleset can flush Docker's existing rules.
+            run([*apt, "install", "-y", "--no-install-recommends", "--no-upgrade", "--no-remove", "nftables"],
+                timeout=900, env=env, code="SNI_NFT_INSTALL_FAILED")
+            if detect_amnezia(self.options)["containerID"] != ingress["containerID"]:
+                fail("AMNEZIA_CHANGED")
+        check_ports(self.options, ingress)
+
     def phase_docker(self):
         suite = ubuntu_suite(self.plan.get("platform"), legacy=True, code="PLAN_CHANGED")
         if self.plan.get("dockerPackages") != docker_packages(self.manifest, self.plan.get("platform"), legacy=True, code="PLAN_CHANGED"):
             fail("PLAN_CHANGED")
+        self.prepare_sni_nftables()
         building = image_mode(self.plan.get("options", {})) == "source"
         facts = docker_facts() if building else docker_facts(building=False)
         if not docker_install_required(facts):

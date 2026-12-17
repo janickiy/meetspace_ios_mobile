@@ -190,7 +190,7 @@ private struct PreflightFacts {
     }
 
     private var amneziaOnHTTPS: Bool {
-        self["amnezia_sni"] == "yes" && self["tcp_443"] == "busy"
+        self["tcp_443"] == "busy" && (self["amnezia_sni"] == "yes" || self["amnezia_sni"] == "missing_nft")
     }
 
     private func port(_ transport: String, number: Int) -> Row {
@@ -207,8 +207,11 @@ private struct PreflightFacts {
             if self["nginx_shared"] == "yes", id == "tcp_80" || id == "tcp_443" {
                 return row(id, title, "Порт используется действующим Nginx. При подготовке плана установщик проверит конфигурацию для \(domain).", .warning)
             }
+            if id == "tcp_443", self["amnezia_sni"] == "docker_inactive" {
+                return row(id, title, "Порт использует Amnezia. Служба Docker неактивна. Проверьте её состояние на VPS и повторите диагностику.", .blocked)
+            }
             if id == "tcp_443", self["amnezia_sni"] == "unavailable" {
-                return row(id, title, "Порт использует Amnezia. Для разделения трафика по SNI нужны активная служба Docker и доступ к nftables.", .blocked)
+                return row(id, title, "Порт использует Amnezia. Не удалось прочитать правила nftables. Проверьте права доступа и поддержку nftables в ядре VPS.", .blocked)
             }
             if id == "tcp_443", self["amnezia_sni"] == "firewall" {
                 return row(id, title, "Порт использует Amnezia. Политика INPUT может заблокировать VPN при включении SNI. Проверьте правила межсетевого экрана на VPS.", .blocked)
@@ -216,6 +219,9 @@ private struct PreflightFacts {
             if amneziaOnHTTPS && id == "tcp_443" {
                 guard self["tcp_80"] == "free", self["tcp_19443"] == "free", self["tcp_19444"] == "free" else {
                     return row(id, title, "Порт использует Amnezia. Для совместной работы нужны свободные порты TCP 80, 19443 и 19444.", .blocked)
+                }
+                if self["amnezia_sni"] == "missing_nft" {
+                    return row(id, title, "Порт использует Amnezia. Для \(domain) можно подготовить план с SNI по IPv4. Пакет nftables не установлен. Установщик добавит его только с вашего согласия и проверит правила до переключения трафика.", .warning)
                 }
                 return row(id, title, "Порт использует Amnezia. Для \(domain) можно разделить трафик по SNI через IPv4. Установщик повторно проверит условия при подготовке плана.", .warning)
             }

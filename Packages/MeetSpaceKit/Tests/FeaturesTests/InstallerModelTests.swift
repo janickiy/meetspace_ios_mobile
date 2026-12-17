@@ -6,14 +6,23 @@ import Testing
 
 @Test(arguments: [false, true])
 func installerAutomaticStatusKeepsProgressVisibleUntilResponse(amneziaSNI: Bool) async throws {
-    let suite = "meetspace.installer.features-tests." + UUID().uuidString
-    let defaults = try #require(UserDefaults(suiteName: suite))
-    let repository = InstallerRepository(transport: InstallerFixtureTransport(amneziaSNI: amneziaSNI), defaults: defaults)
-    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
-    try await verifyAutomaticStatus(repository: repository, amneziaSNI: amneziaSNI)
+    try await exerciseInstaller(amneziaSNI: amneziaSNI, missingNft: false)
 }
 
-@MainActor private func verifyAutomaticStatus(repository: InstallerRepository, amneziaSNI: Bool) async throws {
+@Test func installerCanRequestPlanAndRequiresConsentWhenNftablesIsMissing() async throws {
+    try await exerciseInstaller(amneziaSNI: true, missingNft: true)
+}
+
+private func exerciseInstaller(amneziaSNI: Bool, missingNft: Bool) async throws {
+    let suite = "meetspace.installer.features-tests." + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    let transport = InstallerFixtureTransport(amneziaSNI: amneziaSNI, missingNft: missingNft)
+    let repository = InstallerRepository(transport: transport, defaults: defaults)
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    try await verifyAutomaticStatus(repository: repository, amneziaSNI: amneziaSNI, missingNft: missingNft)
+}
+
+@MainActor private func verifyAutomaticStatus(repository: InstallerRepository, amneziaSNI: Bool, missingNft: Bool) async throws {
     let wizard = InstallerModel(repository: repository)
 
     func wait(for step: InstallerModel.Step) async throws {
@@ -43,9 +52,18 @@ func installerAutomaticStatusKeepsProgressVisibleUntilResponse(amneziaSNI: Bool)
     wizard.authenticate()
     try await wait(for: .preflight)
 
+    if missingNft {
+        try #require(wizard.facts["amnezia_sni"] == "missing_nft")
+        let report = InstallerDiagnostics(facts: wizard.facts, publicIPv4: wizard.host, domain: wizard.domain)
+        #expect(!report.hasBlockers)
+        #expect(report.rows.first { $0.id == "tcp_443" }?.status == .warning)
+    }
     wizard.step = .options
+    if missingNft { wizard.options.admin.username = "team-admin" }
     wizard.requestPlan()
     try await wait(for: .plan)
+    #expect(wizard.plan?.requiresNftables == missingNft)
+    if missingNft { #expect(wizard.plan?.options.admin.username == "team-admin") }
     confirmStandardPlan()
     #expect(!wizard.amneziaSNIConfirmed)
     if amneziaSNI {

@@ -19,7 +19,7 @@ import Testing
 
 private func encodedPlan(_ bundle: InstallerBundle, allowShared: Bool? = nil,
                          allowAmneziaSNI: Bool? = nil,
-                         ingress: [String: Any]? = nil, adminPort: Int = 8081) throws -> Data {
+                         ingress: [String: Any]? = nil, adminPort: Int = 8081, actions: [String]? = nil) throws -> Data {
     var options = InstallerOptions()
     options.domain = "team.example.org"
     options.publicIpv4 = "203.0.113.10"
@@ -34,6 +34,7 @@ private func encodedPlan(_ bundle: InstallerBundle, allowShared: Bool? = nil,
         "docker": ["installed": true], "platform": ["arch": "amd64"], "expiresAt": 2_000_000_000
     ]
     if let ingress { value["ingress"] = ingress }
+    if let actions { value["actions"] = actions }
     value["hash"] = try sha(canonical(value))
     return try canonical(value)
 }
@@ -91,6 +92,9 @@ private func encodedPlan(_ bundle: InstallerBundle, allowShared: Bool? = nil,
     let nginx = "MSPF1\tnginx_shared\tyes\nMSPF1\ttcp_19080\tfree\n"
     #expect(try parse(nginx)["amnezia_sni"] == nil)
     #expect(try parse(active + frontend + loopback)["tcp_19444"] == "busy")
+    for status in ["missing_nft", "docker_inactive"] {
+        #expect(try parse("MSPF1\tamnezia_sni\t\(status)\n" + frontend + loopback)["amnezia_sni"] == status)
+    }
     #expect(try parse(nginx + "MSPF1\tamnezia_sni\tno\n" + frontend + loopback)["amnezia_sni"] == "no")
     for fields in [active + frontend, active + loopback, frontend + loopback,
                    active + frontend + loopback + nginx, active + frontend + loopback + active,
@@ -128,6 +132,39 @@ private func encodedPlan(_ bundle: InstallerBundle, allowShared: Bool? = nil,
         malformed[field] = invalidValue
         let data = try encodedPlan(bundle, allowShared: true, allowAmneziaSNI: true, ingress: malformed)
         #expect(throws: InstallerFailure.response) { try bundle.parsePlan(data) }
+    }
+}
+
+@Test func installerChecksNftablesActionAndRestoresOriginalSNIPlans() throws {
+    let current = try InstallerBundle()
+    let original = try InstallerBundle(revision: .sniLegacy)
+    var ingress: [String: Any] = ["mode": "amnezia-sni", "frontendPort": 19443, "loopbackPort": 19444,
+                                  "containerID": String(repeating: "f", count: 64)]
+    let actions = ["install-nftables", "share-tcp-443-amnezia-sni"]
+    let old = try original.parsePlan(encodedPlan(original, allowAmneziaSNI: true, ingress: ingress))
+    let stored = try JSONEncoder().encode(old)
+    #expect(!String(decoding: stored, as: UTF8.self).contains("installNftables"))
+    let restored = try JSONDecoder().decode(InstallerPlan.self, from: stored)
+    #expect(try InstallerBundle(for: restored).revision == .sniLegacy)
+    #expect(!restored.requiresNftables)
+    #expect(restored.amneziaSNIPort == 19443)
+    let unannounced = try encodedPlan(current, allowAmneziaSNI: true, ingress: ingress, actions: actions)
+    #expect(throws: InstallerFailure.response) { try current.parsePlan(unannounced) }
+
+    ingress["installNftables"] = true
+    let valid = try current.parsePlan(encodedPlan(current, allowAmneziaSNI: true, ingress: ingress, actions: actions))
+    #expect(valid.requiresNftables)
+    #expect(try InstallerBundle(for: valid).revision == .current)
+    let outdated = try encodedPlan(original, allowAmneziaSNI: true, ingress: ingress, actions: actions)
+    #expect(throws: InstallerFailure.response) { try original.parsePlan(outdated) }
+    for malformed in [[], actions + ["install-nftables"]] {
+        let data = try encodedPlan(current, allowAmneziaSNI: true, ingress: ingress, actions: malformed)
+        #expect(throws: InstallerFailure.response) { try current.parsePlan(data) }
+    }
+    for flag in [false, 1, "true"] as [Any] {
+        ingress["installNftables"] = flag
+        let data = try encodedPlan(current, allowAmneziaSNI: true, ingress: ingress, actions: actions)
+        #expect(throws: InstallerFailure.response) { try current.parsePlan(data) }
     }
 }
 

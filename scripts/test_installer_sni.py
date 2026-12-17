@@ -102,6 +102,74 @@ class SNITests(unittest.TestCase):
         self.rejected("SNI_FIREWALL", r.create_plan, OPTIONS, self.recipe)
         self.assertFalse(any(self.root.iterdir()))
 
+    def test_missing_nft_is_an_explicit_read_only_plan_not_a_firewall_bypass(self):
+        with patch.object(r.shutil, "which", side_effect=lambda name: None if name == "nft" else name):
+            plan = r.create_plan(OPTIONS, self.recipe)
+            self.assertIs(plan["ingress"]["installNftables"], True)
+            self.assertEqual(plan["actions"][0], "install-nftables")
+            self.assertEqual(r.manifest_for_plan(self.recipe, plan), self.recipe)
+            self.assertFalse(any(args[0] in ("apt-get", "nft") for args, _ in self.commands))
+            self.rejected("SNI_NFT_UNAVAILABLE", r.detect_amnezia, OPTIONS)
+            req = {"jobId": JOB, "plan": plan, "confirmedPlanHash": plan["hash"], "acceptAcmeTerms": True}
+            self.rejected("AMNEZIA_SNI_CONSENT_REQUIRED", r.apply, req, self.recipe, self.bundle)
+            self.assertFalse(any(self.root.iterdir()))
+            plan["actions"].remove("install-nftables")
+            plan["hash"] = r.digest(r.canonical({k: v for k, v in plan.items() if k != "hash"}))
+            self.rejected("PLAN_CHANGED", r.manifest_for_plan, self.recipe, plan)
+
+    def test_missing_apt_or_blocked_input_cannot_be_deferred(self):
+        with patch.object(r.shutil, "which", side_effect=lambda name: None if name in ("apt-get", "nft") else name):
+            self.rejected("SNI_NFT_UNAVAILABLE", r.create_plan, OPTIONS, self.recipe)
+        def drop(args, **kwargs):
+            return b"-P INPUT DROP" if args[0] == "iptables" else self.command(args, **kwargs)
+        with patch.object(r.shutil, "which", side_effect=lambda name: None if name == "nft" else name), patch.object(r, "run", drop):
+            self.rejected("SNI_FIREWALL", r.create_plan, OPTIONS, self.recipe)
+
+    def test_missing_nft_installed_once_even_when_docker_needs_no_updates(self):
+        ready = False
+        apt = []
+        def command(args, **kwargs):
+            nonlocal ready
+            if args[0] != "apt-get":
+                return self.command(args, **kwargs)
+            apt.append(args)
+            self.assertEqual(kwargs["env"]["NEEDRESTART_MODE"], "l")
+            if "install" in args:
+                ready = True
+        worker = self.worker()
+        worker.manifest = self.recipe
+        with patch.object(r.shutil, "which", side_effect=lambda name: name if ready or name != "nft" else None), patch.object(r, "run", command):
+            worker.plan = r.create_plan(OPTIONS, self.recipe)
+            with patch.object(r, "docker_facts", return_value={"installed": True}):
+                worker.phase_docker()
+                worker.phase_docker()
+        self.assertEqual(len(apt), 2)
+        self.assertIn("update", apt[0])
+        self.assertEqual(apt[1][-6:], ["install", "-y", "--no-install-recommends", "--no-upgrade", "--no-remove", "nftables"])
+        self.assertFalse(any(a[:2] in (["systemctl", "start"], ["systemctl", "enable"]) for a, _ in self.commands))
+        self.assertEqual(sum("--check" in args for args, _ in self.commands), 2)
+
+    def test_recheck_blocks_after_package_install_or_if_vpn_changed(self):
+        worker = self.worker()
+        worker.plan["ingress"]["installNftables"] = True
+        ready = False
+        def command(args, **kwargs):
+            nonlocal ready
+            if args[0] == "apt-get":
+                ready = "install" in args
+                return
+            return self.command(args, **kwargs)
+        self.firewall = [{"chain": {"family": "ip", "hook": "input", "policy": "drop"}}]
+        with patch.object(r.shutil, "which", side_effect=lambda name: name if ready or name != "nft" else None), patch.object(r, "run", command):
+            self.rejected("SNI_FIREWALL", worker.prepare_sni_nftables)
+            self.assertTrue(ready)
+            self.assertFalse(any(args[0] == "nft" and "-f" in args for args, _ in self.commands))
+            self.firewall = []
+            self.vpn["id"] = "b" * 64
+            ready = False
+            self.rejected("AMNEZIA_CHANGED", worker.prepare_sni_nftables)
+            self.assertFalse(ready)
+
     def test_explicit_consent_and_same_container_required_before_apply(self):
         plan = r.create_plan(OPTIONS, self.recipe)
         req = {"jobId": JOB, "plan": plan, "confirmedPlanHash": plan["hash"], "acceptAcmeTerms": True}

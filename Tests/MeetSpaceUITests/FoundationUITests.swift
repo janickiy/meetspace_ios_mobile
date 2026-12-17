@@ -40,8 +40,14 @@ import UIKit
         verifyInstaller(amneziaSNI: true)
     }
 
-    private func verifyInstaller(amneziaSNI: Bool) {
-        let app = launch(["-installer-fixture", amneziaSNI ? "-installer-amnezia-sni" : "-installer-shared-nginx"])
+    func testInstallerAmneziaWithoutNftablesExplainsInstallationBeforeConsent() {
+        verifyInstaller(amneziaSNI: true, missingNft: true)
+    }
+
+    private func verifyInstaller(amneziaSNI: Bool, missingNft: Bool = false) {
+        var arguments = ["-installer-fixture", amneziaSNI ? "-installer-amnezia-sni" : "-installer-shared-nginx"]
+        if missingNft { arguments.append("-installer-missing-nft") }
+        let app = launch(arguments)
         capture(app, name: "beta-welcome")
         let deploy = app.buttons["deployServer"]
         reveal(deploy, in: app); deploy.tap()
@@ -171,6 +177,9 @@ import UIKit
         XCTAssertTrue(https.label.contains(amneziaSNI ? "Amnezia" : "действующим Nginx"))
         XCTAssertTrue(https.label.contains("meet.example.org"))
         XCTAssertTrue(https.label.contains("WARN"))
+        if missingNft {
+            XCTAssertTrue(https.label.contains("Пакет nftables не установлен"))
+        }
         capture(app, name: amneziaSNI ? "beta-installer-amnezia-ports" : "beta-installer-nginx-ports")
         if UIDevice.current.userInterfaceIdiom == .pad {
             checkOrientations(app, screen: "installer-diagnostics") { _ in show(https) }
@@ -187,6 +196,10 @@ import UIKit
             XCTAssertTrue(notice.label.contains("meet.example.org в SNI"))
             XCTAssertTrue(notice.label.contains("UDP 443"))
             XCTAssertTrue(app.staticTexts["127.0.0.1:19444"].exists)
+            XCTAssertEqual(app.staticTexts["installer.nftablesNotice"].exists, missingNft)
+            if missingNft {
+                XCTAssertTrue(app.staticTexts["installer.nftablesNotice"].label.contains("без запуска службы"))
+            }
         } else {
             XCTAssertTrue(notice.label.contains("отдельный сайт meet.example.org"))
             XCTAssertTrue(app.staticTexts["127.0.0.1:19080"].exists)

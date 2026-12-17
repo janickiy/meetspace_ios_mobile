@@ -30,6 +30,8 @@ import Testing
     #expect(installerErrorMessage("AMNEZIA_CHANGED").contains("новый план"))
     #expect(installerErrorMessage("SNI_FIREWALL").contains("INPUT"))
     #expect(installerErrorMessage("SNI_UNAVAILABLE").contains("nftables"))
+    #expect(installerErrorMessage("SNI_NFT_INSTALL_FAILED").contains("Не удалось установить пакет nftables"))
+    #expect(installerErrorMessage("SNI_NFT_UNAVAILABLE").contains("Не удалось проверить правила nftables"))
     #expect(installerErrorMessage("SNI_CONFLICT").contains("19443 и 19444"))
     #expect(installerErrorMessage("SNI_PROXY_FAILED").contains("Nginx stream"))
     #expect(installerErrorMessage("SNI_ROLLBACK_FAILED").contains("ip meetspace_sni"))

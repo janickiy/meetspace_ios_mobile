@@ -7,10 +7,12 @@ public actor InstallerFixtureTransport: InstallerTransport {
     private var plan: [String:Any] = [:]
     private let sharedNginx: Bool
     private let amneziaSNI: Bool
+    private let missingNft: Bool
     /// Создаёт транспорт с локальной имитацией установки для тестов.
-    public init(sharedNginx: Bool = false, amneziaSNI: Bool = false) {
+    public init(sharedNginx: Bool = false, amneziaSNI: Bool = false, missingNft: Bool = false) {
         self.sharedNginx = sharedNginx
         self.amneziaSNI = amneziaSNI
+        self.missingNft = missingNft
     }
     /// Возвращает фиксированный ключ тестового SSH-хоста.
     /// - Parameter endpoint: Адрес, порт и имя пользователя SSH-сервера.
@@ -34,7 +36,8 @@ public actor InstallerFixtureTransport: InstallerTransport {
             }
             var result = fields.map { "MSPF1\t\($0.key)\t\($0.value)" }
             result.append("MSPF1\tnginx_shared\t\(sharedNginx ? "yes" : "no")")
-            result.append("MSPF1\tamnezia_sni\t\(amneziaSNI ? "yes" : "no")")
+            let sni = amneziaSNI ? (missingNft ? "missing_nft" : "yes") : "no"
+            result.append("MSPF1\tamnezia_sni\t\(sni)")
             result += [80,443,3478,5349,50010,19080,19443,19444].map { port in
                 let busy = (sharedNginx && (port == 80 || port == 443)) || (amneziaSNI && port == 443)
                 return "MSPF1\ttcp_\(port)\t\(busy ? "busy" : "free")"
@@ -55,8 +58,13 @@ public actor InstallerFixtureTransport: InstallerTransport {
                     return try canonical(["protocol":"MSI1","ok":false,"errorCode":"PORT_OCCUPIED"])
                 }
                 plan["docker"] = ["installed": true, "installCompose": true]
-                plan["ingress"] = ["mode": "amnezia-sni", "frontendPort": 19443, "loopbackPort": 19444,
-                                   "containerID": String(repeating: "a", count: 64)] as [String: Any]
+                var ingress: [String: Any] = ["mode": "amnezia-sni", "frontendPort": 19443, "loopbackPort": 19444,
+                                              "containerID": String(repeating: "a", count: 64)]
+                if missingNft {
+                    ingress["installNftables"] = true
+                    plan["actions"] = ["install-nftables", "install-compose", "share-tcp-443-amnezia-sni"]
+                }
+                plan["ingress"] = ingress
             } else if sharedNginx {
                 guard let options = request["options"] as? [String: Any], options["allowSharedNginx"] as? Bool == true else {
                     return try canonical(["protocol":"MSI1","ok":false,"errorCode":"PORT_OCCUPIED"])

@@ -41,7 +41,7 @@ let package = Package(
             .copy("Resources/runner.py"), .copy("Resources/release.json"),
             .copy("Resources/release.sig"), .copy("Resources/trust-root.pem"),
             .copy("Resources/docker.asc"), .copy("Resources/preflight.sh"),
-            .copy("Resources/legacy-0.6.22"), .copy("Resources/legacy-0.6.23"),
+            .copy("Resources/legacy-0.6.22"), .copy("Resources/legacy-0.6.23"), .copy("Resources/legacy-0.6.24"),
             .copy("Resources/SSH-THIRD-PARTY-NOTICES.txt")
         ]),
         .target(name: "MeetSpaceFeatures", dependencies: ["MeetSpaceInstaller", "MeetSpaceCore", "MeetSpaceAPI", "MeetSpaceStorage", "MeetSpaceRealtime", "MeetSpaceMedia", "MeetSpaceCalling", "MeetSpaceBroadcast", "MeetSpaceDesignSystem"], path: "Sources/Features", resources: [.copy("ChatPhotos"), .copy("ConferencePhotos")]),

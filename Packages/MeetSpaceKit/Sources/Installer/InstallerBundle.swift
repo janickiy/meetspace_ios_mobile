@@ -3,7 +3,8 @@ import Security
 
 struct InstallerBundle {
     enum Revision: String {
-        case current = "3e3c96d4405a4ebff2d0c8c57dc1e7eeec0f8fb41a417df49da558e6d6846eaf"
+        case current = "5a6eeafd096584987b622396f5046f9027858c86ea4caa65f211e6c9ff04e9bf"
+        case sniLegacy = "3e3c96d4405a4ebff2d0c8c57dc1e7eeec0f8fb41a417df49da558e6d6846eaf"
         case nginxLegacy = "316fdb69738220300c3b38a5fc0b0ba091906ebcca1555a04707d86523f9824d"
         case legacy = "144333d90e2dff3de2ab16d9d69a4de2a5895a925edf9d2043ce35a60139143b"
     }
@@ -25,6 +26,7 @@ struct InstallerBundle {
         self.revision = revision
         let directory: String? = switch revision {
         case .current: nil
+        case .sniLegacy: "legacy-0.6.24"
         case .nginxLegacy: "legacy-0.6.23"
         case .legacy: "legacy-0.6.22"
         }
@@ -36,7 +38,7 @@ struct InstallerBundle {
             "docker.asc": resource("docker.asc")
         ]
         manifest = try object(files["release.json"]!)
-        // The iOS SNI recipe and both recovery bundles use the same publisher key.
+        // All recovery bundles use the same publisher key as the current recipe.
         guard sha(files["trust-root.pem"]!) == "9f16201125cd17dc9fb90a7579e78589c76ecbfdb1ee80df3428ee34d6b90dfc",
               sha(files["runner.py"]!) == revision.rawValue,
               manifest["runnerSha256"] as? String == revision.rawValue,
@@ -66,7 +68,7 @@ struct InstallerBundle {
     /// - Parameter data: Байты preflight.sh из бандла приложения.
     static func verifiedPreflightScript(_ data: Data) throws -> Data {
         // The read-only probe is pinned separately from the signed application recipe.
-        guard sha(data) == "0631d6ec333099a75b1edf06292fdafdcda830799bf86a5846fd9559553be0da" else {
+        guard sha(data) == "f6b645a57129c3d07981c3fb9d16ae1ca4c706db7b5bf1e87c57b0997e3c879d" else {
             throw InstallerFailure.response
         }
         return data
@@ -96,6 +98,7 @@ struct InstallerBundle {
         let options = try JSONDecoder().decode(InstallerOptions.self, from: canonical(optionsValue)).validated()
         var nginxProxyPort: Int?
         var amneziaSNIPort: Int?
+        var installNftables: Bool?
         if let ingress = value["ingress"] {
             guard let settings = ingress as? [String: Any] else { throw InstallerFailure.response }
             switch settings["mode"] as? String {
@@ -106,8 +109,17 @@ struct InstallerBundle {
                       options.admin.httpsPort != port else { throw InstallerFailure.response }
                 nginxProxyPort = port
             case "amnezia-sni":
-                guard revision == .current, options.allowAmneziaSNI == true,
-                      Set(settings.keys) == ["mode", "loopbackPort", "frontendPort", "containerID"],
+                var fields: Set<String> = ["mode", "loopbackPort", "frontendPort", "containerID"]
+                if let flag = settings["installNftables"] {
+                    guard revision == .current, let number = flag as? NSNumber,
+                          CFGetTypeID(number) == CFBooleanGetTypeID(), number.boolValue else {
+                        throw InstallerFailure.response
+                    }
+                    fields.insert("installNftables")
+                    installNftables = true
+                }
+                guard revision == .current || revision == .sniLegacy, options.allowAmneziaSNI == true,
+                      Set(settings.keys) == fields,
                       let frontend = settings["frontendPort"] as? Int, frontend == 19443,
                       let backend = settings["loopbackPort"] as? Int, backend == 19444,
                       let id = settings["containerID"] as? String, id.utf8.count == 64,
@@ -117,6 +129,10 @@ struct InstallerBundle {
             default:
                 throw InstallerFailure.response
             }
+        }
+        guard let actions = (value["actions"] ?? [String]()) as? [String],
+              actions.filter({ $0 == "install-nftables" }).count == (installNftables == true ? 1 : 0) else {
+            throw InstallerFailure.response
         }
         var effective = manifest
         if let lock = value["sourceLock"] as? [String:Any] {
@@ -147,6 +163,7 @@ struct InstallerBundle {
         return InstallerPlan(json: data, hash: hash, commit: commit, version: version, architecture: architecture,
             resourceProfile: value["resourceProfile"] as? String ?? "standard", requiresDocker: !installed || docker["installCompose"] as? Bool == true || docker["installBuildx"] as? Bool == true,
             expiresAt: Date(timeIntervalSince1970: expiry), options: options, existingJobID: value["existingJobId"] as? String,
-            existingPlanHash: value["existingPlanHash"] as? String, nginxProxyPort: nginxProxyPort, amneziaSNIPort: amneziaSNIPort)
+            existingPlanHash: value["existingPlanHash"] as? String, nginxProxyPort: nginxProxyPort,
+            amneziaSNIPort: amneziaSNIPort, installNftables: installNftables)
     }
 }

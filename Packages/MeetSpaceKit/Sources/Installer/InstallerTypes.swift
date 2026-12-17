@@ -123,6 +123,9 @@ public struct InstallerPlan: Codable, Sendable, Equatable {
     public let existingPlanHash: String?
     public let nginxProxyPort: Int?
     public let amneziaSNIPort: Int?
+    // Absent from tickets saved before optional nftables provisioning.
+    let installNftables: Bool?
+    public var requiresNftables: Bool { installNftables == true }
 }
 public struct InstallerTicket: Codable, Sendable, Equatable {
     public let endpoint: InstallerEndpoint
