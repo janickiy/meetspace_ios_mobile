@@ -1,23 +1,46 @@
-// Render the existing, design-sourced BrandMark. No new logo is invented.
-// swiftc -parse-as-library scripts/render_app_icon.swift \
-//   Packages/MeetSpaceKit/Sources/DesignSystem/BrandMark.swift -o /tmp/meetspace-icon
-// /tmp/meetspace-icon App/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+// Render the white and dark icons from MeetSpace-Icons.zip using the shared BrandMark.
+// swiftc -parse-as-library scripts/render_app_icon.swift -o /tmp/meetspace-icon
+// /tmp/meetspace-icon App/Assets.xcassets/AppIcon.appiconset/AppIcon.png \
+//   App/Assets.xcassets/AppIcon.appiconset/AppIconDark.png
 import AppKit
 import SwiftUI
 import ImageIO
 import UniformTypeIdentifiers
 
 @main @MainActor struct AppIconRenderer {
-    /// Сохраняет фирменный знак на белом фоне как непрозрачную иконку приложения 1024 × 1024 по пути из аргументов запуска.
+    /// Сохраняет светлую и, при наличии второго пути, тёмную иконку приложения.
     static func main() throws {
-        guard CommandLine.arguments.count == 2 else {
+        let paths = CommandLine.arguments.dropFirst()
+        guard let lightPath = paths.first, paths.count <= 2 else {
             throw NSError(domain: "AppIconRenderer", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "Supply an output PNG path"])
+                          userInfo: [NSLocalizedDescriptionKey: "Supply a light PNG path and optionally a dark PNG path"])
         }
-        let output = URL(fileURLWithPath: CommandLine.arguments[1])
-        let renderer = ImageRenderer(content: BrandMark().frame(width: 704, height: 736)
-            .frame(width: 1024, height: 1024).background(Color.white)
-            .environment(\.colorScheme, .light))
+        let markURL = URL(fileURLWithPath: "Packages/MeetSpaceKit/Sources/DesignSystem/Resources/BrandAssets.xcassets/BrandMark.imageset/BrandMark.svg")
+        guard let mark = NSImage(contentsOf: markURL) else {
+            throw NSError(domain: "AppIconRenderer", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "Run the renderer from the repository root so it can load BrandMark.svg"])
+        }
+        try render(mark, to: lightPath, colors: [.white, Color(red: 243 / 255, green: 246 / 255, blue: 1)])
+        if let darkPath = paths.dropFirst().first {
+            try render(mark, to: darkPath, colors: [
+                Color(red: 21 / 255, green: 35 / 255, blue: 63 / 255),
+                Color(red: 7 / 255, green: 12 / 255, blue: 34 / 255)
+            ])
+        }
+    }
+
+    private static func render(_ mark: NSImage, to path: String, colors: [Color]) throws {
+        let output = URL(fileURLWithPath: path)
+        // The SVG centers a 200 × 210 mark at 0.836 scale on a 256-point tile.
+        // BrandMark's canvas includes ten points of padding on each side.
+        let scale = 0.836 * 4.0
+        let background = LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
+        let renderer = ImageRenderer(content: Image(nsImage: mark)
+            .resizable()
+            .scaledToFit()
+            .frame(width: 220 * scale, height: 230 * scale)
+            .frame(width: 1024, height: 1024)
+            .background(background))
         renderer.scale = 1
         guard let image = renderer.cgImage,
               let context = CGContext(data: nil, width: 1024, height: 1024, bitsPerComponent: 8,
@@ -35,6 +58,6 @@ import UniformTypeIdentifiers
         }
         CGImageDestinationAddImage(destination, opaque, nil)
         guard CGImageDestinationFinalize(destination) else { throw NSError(domain: "AppIconRenderer", code: 4) }
-        print("PASS: opaque 1024×1024 sRGB App Icon")
+        print("PASS: opaque 1024×1024 sRGB \(output.lastPathComponent)")
     }
 }

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="220" height="230" viewBox="-10 -10 220 230">
+  <defs>
+    <linearGradient id="cyanHead" x1="0" y1="0" x2=".65" y2="1">
+      <stop stop-color="#06DFFF" />
+      <stop offset=".48" stop-color="#00B9F4" />
+      <stop offset="1" stop-color="#0064FF" />
+    </linearGradient>
+    <linearGradient id="purpleHead" x1=".85" y1="0" x2=".2" y2="1">
+      <stop stop-color="#C34DFF" />
+      <stop offset=".55" stop-color="#9140FF" />
+      <stop offset="1" stop-color="#5E25FF" />
+    </linearGradient>
+    <linearGradient id="backRibbon" x1="1" y1="0" x2=".1" y2="1">
+      <stop stop-color="#CE55F4" />
+      <stop offset=".38" stop-color="#9841FD" />
+      <stop offset="1" stop-color="#413CFF" />
+    </linearGradient>
+    <linearGradient id="frontRibbon" gradientUnits="userSpaceOnUse" x1="8" y1="84" x2="188" y2="204">
+      <stop stop-color="#00D4F3" />
+      <stop offset=".3" stop-color="#009EFE" />
+      <stop offset=".62" stop-color="#2448FF" />
+      <stop offset="1" stop-color="#7620FF" />
+    </linearGradient>
+    <linearGradient id="leftFold" x1=".2" y1="1" x2=".8" y2="0">
+      <stop stop-color="#00C2F6" />
+      <stop offset=".48" stop-color="#0095FF" />
+      <stop offset="1" stop-color="#0751FF" />
+    </linearGradient>
+  </defs>
+  <circle cx="52" cy="27" r="27" fill="url(#cyanHead)" />
+  <circle cx="151" cy="27" r="27" fill="url(#purpleHead)" />
+  <path fill="url(#backRibbon)" d="M103 85 129 69C140 61 149 58 160 59C184 60 200 76 200 100V172C200 195 186 210 166 210C153 210 143 205 130 196L49 141Z" />
+  <path fill="url(#frontRibbon)" d="M42 59C54 59 63 63 77 73L180 147C193 156 200 165 200 178C200 197 186 210 166 210C153 210 141 204 128 194L65 149C53 141 44 142 33 151L0 179V101C0 78 17 59 42 59Z" />
+  <path fill="url(#leftFold)" d="M0 172C0 160 5 151 15 143L38 125C47 118 55 118 64 124L105 154 64 190C51 202 41 208 28 208C11 208 0 193 0 172Z" />
+</svg>
