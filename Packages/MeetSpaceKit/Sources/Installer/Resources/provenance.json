@@ -2,16 +2,22 @@
   "androidCommit": "87f5f520053a89570cc702b14faf697e2fca92b4",
   "source": "https://github.com/janickiy/meet-space-android",
   "sha256": {
-    "runner.py": "316fdb69738220300c3b38a5fc0b0ba091906ebcca1555a04707d86523f9824d",
-    "release.json": "f8808ce44b7f152e214eae50a890738b89a06201047b21dafaa7537be8f5665b",
-    "release.sig": "fec08c73db11a5d840d6b1a5f4bfcc8b38c42c9facefda49808119a59b4f63c5",
+    "runner.py": "3e3c96d4405a4ebff2d0c8c57dc1e7eeec0f8fb41a417df49da558e6d6846eaf",
+    "release.json": "845cacf350376bbb4f445cd0de8e8c247472b66c946183e2db26328dabc1995e",
+    "release.sig": "044ad7bf843a328f83bb09172f58680552973d47a6ce87bc69c3a0066d035d7d",
     "trust-root.pem": "9f16201125cd17dc9fb90a7579e78589c76ecbfdb1ee80df3428ee34d6b90dfc",
     "docker.asc": "1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570",
-    "preflight.sh": "afa7fb68a7bfe7ef33fa13c0ce48865ff79e938735d7579881837654bd8c9659"
+    "preflight.sh": "0631d6ec333099a75b1edf06292fdafdcda830799bf86a5846fd9559553be0da"
   },
   "legacy-0.6.22": {
     "release.json": "3961b54525ee313d8b9f8fd4dfd1eb55f391ae6b377efae7f33e31ef48b5f98d",
     "release.sig": "ef7cc137f55cd19b491463a40326efbace4a0debbfc6bfcc1fe6522494dd65d7",
     "runner.py": "144333d90e2dff3de2ab16d9d69a4de2a5895a925edf9d2043ce35a60139143b"
+  },
+  "iosChanges": "SNI routing for Amnezia on TCP 443, based on the Android recipe above",
+  "legacy-0.6.23": {
+    "release.json": "f8808ce44b7f152e214eae50a890738b89a06201047b21dafaa7537be8f5665b",
+    "release.sig": "fec08c73db11a5d840d6b1a5f4bfcc8b38c42c9facefda49808119a59b4f63c5",
+    "runner.py": "316fdb69738220300c3b38a5fc0b0ba091906ebcca1555a04707d86523f9824d"
   }
 }

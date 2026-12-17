@@ -33,7 +33,15 @@ import UIKit
 
     /// Проходит этапы установщика бета-версии и проверяет валидацию полей до перехода к установке.
     func testBetaInstallerNavigationAndValidation() {
-        let app = launch(["-installer-fixture", "-installer-shared-nginx"])
+        verifyInstaller(amneziaSNI: false)
+    }
+
+    func testInstallerAmneziaRequiresSeparateConsent() {
+        verifyInstaller(amneziaSNI: true)
+    }
+
+    private func verifyInstaller(amneziaSNI: Bool) {
+        let app = launch(["-installer-fixture", amneziaSNI ? "-installer-amnezia-sni" : "-installer-shared-nginx"])
         capture(app, name: "beta-welcome")
         let deploy = app.buttons["deployServer"]
         reveal(deploy, in: app); deploy.tap()
@@ -131,21 +139,23 @@ import UIKit
         XCTAssertTrue(app.switches["installer.trust"].waitForExistence(timeout: 10))
         capture(app, name: "beta-installer-fingerprint")
         toggle("installer.trust"); tap("installer.trustContinue")
-        let sshPassword = "12345678"
-        let passwordVisibility = app.buttons["installer.passwordVisibility"]
-        fill("installer.password", sshPassword, secure: true)
-        XCTAssertEqual(passwordVisibility.label, "Показать пароль SSH")
-        tap("installer.passwordVisibility")
-        let visiblePassword = app.textFields["installer.password"]
-        XCTAssertTrue(visiblePassword.waitForExistence(timeout: 5))
-        XCTAssertEqual(visiblePassword.value as? String, sshPassword)
-        XCTAssertEqual(passwordVisibility.label, "Скрыть пароль SSH")
-        tap("installer.passwordVisibility")
-        let maskedPassword = app.secureTextFields["installer.password"]
-        XCTAssertTrue(maskedPassword.waitForExistence(timeout: 5))
-        XCTAssertFalse(visiblePassword.exists)
-        XCTAssertEqual((maskedPassword.value as? String)?.count, sshPassword.count)
-        XCTAssertNotEqual(maskedPassword.value as? String, sshPassword)
+        if !amneziaSNI {
+            let sshPassword = "12345678"
+            let passwordVisibility = app.buttons["installer.passwordVisibility"]
+            fill("installer.password", sshPassword, secure: true)
+            XCTAssertEqual(passwordVisibility.label, "Показать пароль SSH")
+            tap("installer.passwordVisibility")
+            let visiblePassword = app.textFields["installer.password"]
+            XCTAssertTrue(visiblePassword.waitForExistence(timeout: 5))
+            XCTAssertEqual(visiblePassword.value as? String, sshPassword)
+            XCTAssertEqual(passwordVisibility.label, "Скрыть пароль SSH")
+            tap("installer.passwordVisibility")
+            let maskedPassword = app.secureTextFields["installer.password"]
+            XCTAssertTrue(maskedPassword.waitForExistence(timeout: 5))
+            XCTAssertFalse(visiblePassword.exists)
+            XCTAssertEqual((maskedPassword.value as? String)?.count, sshPassword.count)
+            XCTAssertNotEqual(maskedPassword.value as? String, sshPassword)
+        }
         capture(app, name: "beta-installer-access")
         tap("installer.authenticate")
         XCTAssertTrue(app.buttons["installer.optionsNext"].waitForExistence(timeout: 10))
@@ -158,10 +168,10 @@ import UIKit
         capture(app, name: "beta-installer-diagnostics-statuses")
         let https = app.descendants(matching: .any)["installer.diagnostic.tcp_443"].firstMatch
         show(https)
-        XCTAssertTrue(https.label.contains("действующим Nginx"))
+        XCTAssertTrue(https.label.contains(amneziaSNI ? "Amnezia" : "действующим Nginx"))
         XCTAssertTrue(https.label.contains("meet.example.org"))
         XCTAssertTrue(https.label.contains("WARN"))
-        capture(app, name: "beta-installer-nginx-ports")
+        capture(app, name: amneziaSNI ? "beta-installer-amnezia-ports" : "beta-installer-nginx-ports")
         if UIDevice.current.userInterfaceIdiom == .pad {
             checkOrientations(app, screen: "installer-diagnostics") { _ in show(https) }
             // Сохраняем исходную ориентацию для последующих шагов с клавиатурой.
@@ -171,15 +181,30 @@ import UIKit
         XCTAssertTrue(app.textFields["installer.installDomain"].waitForExistence(timeout: 10))
         capture(app, name: "beta-installer-options")
         tap("installer.getPlan")
-        let nginxNotice = app.staticTexts["installer.nginxNotice"]
-        show(nginxNotice)
-        XCTAssertTrue(nginxNotice.label.contains("отдельный сайт meet.example.org"))
-        XCTAssertTrue(app.staticTexts["127.0.0.1:19080"].exists)
-        capture(app, name: "beta-installer-nginx-plan")
-        fill("installer.adminPassword", "12345678", secure: true)
-        fill("installer.adminRepeat", "12345678", secure: true)
+        let notice = app.staticTexts[amneziaSNI ? "installer.amneziaNotice" : "installer.nginxNotice"]
+        show(notice)
+        if amneziaSNI {
+            XCTAssertTrue(notice.label.contains("meet.example.org в SNI"))
+            XCTAssertTrue(notice.label.contains("UDP 443"))
+            XCTAssertTrue(app.staticTexts["127.0.0.1:19444"].exists)
+        } else {
+            XCTAssertTrue(notice.label.contains("отдельный сайт meet.example.org"))
+            XCTAssertTrue(app.staticTexts["127.0.0.1:19080"].exists)
+        }
+        capture(app, name: amneziaSNI ? "beta-installer-amnezia-plan" : "beta-installer-nginx-plan")
+        if !amneziaSNI {
+            fill("installer.adminPassword", "12345678", secure: true)
+            fill("installer.adminRepeat", "12345678", secure: true)
+        }
         if app.switches["installer.confirmDocker"].exists { toggle("installer.confirmDocker") }
         toggle("installer.confirmACME"); toggle("installer.confirmPlan")
+        if amneziaSNI {
+            XCTAssertFalse(app.buttons["installer.apply"].isEnabled)
+            toggle("installer.confirmAmneziaSNI")
+        } else {
+            XCTAssertFalse(app.switches["installer.confirmAmneziaSNI"].exists)
+        }
+        XCTAssertTrue(app.buttons["installer.apply"].isEnabled)
         capture(app, name: "beta-installer-plan")
         tap("installer.apply")
         XCTAssertTrue(app.buttons["installer.finish"].waitForExistence(timeout: 20))

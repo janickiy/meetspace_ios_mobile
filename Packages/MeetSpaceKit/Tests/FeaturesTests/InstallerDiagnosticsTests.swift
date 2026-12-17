@@ -126,4 +126,60 @@ struct InstallerDiagnosticsTests {
             #expect(rows[id]?.detail == "ss недоступен: состояние порта неизвестно.")
         }
     }
+
+    private let amneziaFacts = [
+        "existing_paths": "no", "ports_known": "yes", "nginx_shared": "no",
+        "amnezia_sni": "yes", "tcp_443": "busy", "tcp_80": "free",
+        "tcp_19443": "free", "tcp_19444": "free"
+    ]
+
+    @Test func confirmedAmneziaCanShareHTTPSOnlyForTheRequestedDomain() {
+        let report = InstallerDiagnostics(facts: amneziaFacts, publicIPv4: "203.0.113.10", domain: "team.example.org")
+        let rows = Dictionary(uniqueKeysWithValues: report.rows.map { ($0.id, $0) })
+        #expect(!report.hasBlockers)
+        #expect(rows["tcp_443"]?.status == .warning)
+        for token in ["Amnezia", "SNI", "IPv4", "team.example.org"] {
+            #expect(rows["tcp_443"]?.detail.contains(token) == true)
+        }
+        #expect(rows["tcp_19080"] == nil)
+        for id in ["tcp_80", "tcp_19443", "tcp_19444"] { #expect(rows[id]?.status == .pass) }
+    }
+
+    @Test(arguments: ["tcp_80", "tcp_19443", "tcp_19444"])
+    func amneziaRequiresVerifiedFreePorts(_ id: String) {
+        for value in ["busy", "unknown"] {
+            var facts = amneziaFacts
+            facts[id] = value
+            let report = InstallerDiagnostics(facts: facts, publicIPv4: "203.0.113.10", domain: "team.example.org")
+            let rows = Dictionary(uniqueKeysWithValues: report.rows.map { ($0.id, $0) })
+            #expect(report.hasBlockers)
+            #expect(rows["tcp_443"]?.status == .blocked)
+            #expect(rows[id]?.status == (value == "busy" ? .blocked : .unknown))
+        }
+    }
+
+    @Test(arguments: ["unavailable", "firewall"])
+    func amneziaExplainsMissingPrerequisite(_ issue: String) {
+        var facts = amneziaFacts
+        facts["amnezia_sni"] = issue
+        let report = InstallerDiagnostics(facts: facts, publicIPv4: "203.0.113.10", domain: "team.example.org")
+        let row = report.rows.first { $0.id == "tcp_443" }
+        #expect(row?.status == .blocked)
+        #expect(row?.detail.contains(issue == "firewall" ? "INPUT" : "nftables") == true)
+    }
+
+    @Test func unverifiedAmneziaAndUnknownSocketInformationDoNotPermitSharing() {
+        var facts = amneziaFacts
+        facts["amnezia_sni"] = "no"
+        let otherService = InstallerDiagnostics(facts: facts, publicIPv4: "203.0.113.10", domain: "team.example.org")
+        #expect(otherService.rows.first { $0.id == "tcp_443" }?.status == .blocked)
+        #expect(!otherService.rows.contains { $0.id == "tcp_19443" || $0.id == "tcp_19444" })
+
+        facts = amneziaFacts
+        facts["ports_known"] = "no"
+        let unknown = InstallerDiagnostics(facts: facts, publicIPv4: "203.0.113.10", domain: "team.example.org")
+        for id in ["tcp_443", "tcp_19443", "tcp_19444"] {
+            #expect(unknown.rows.first { $0.id == id }?.status == .unknown)
+        }
+    }
 }

@@ -183,13 +183,19 @@ private struct PreflightFacts {
         result += [3478, 50010].map { port("UDP", number: $0) }
         if self["nginx_shared"] == "yes" {
             result.append(port("TCP", number: 19080))
+        } else if amneziaOnHTTPS {
+            result += [19443, 19444].map { port("TCP", number: $0) }
         }
         return result
     }
 
+    private var amneziaOnHTTPS: Bool {
+        self["amnezia_sni"] == "yes" && self["tcp_443"] == "busy"
+    }
+
     private func port(_ transport: String, number: Int) -> Row {
         let id = "\(transport.lowercased())_\(number)"
-        let internalPort = id == "tcp_19080"
+        let internalPort = ["tcp_19080", "tcp_19443", "tcp_19444"].contains(id)
         let title = internalPort ? "Внутренний порт \(number)/\(transport)" : "Порт \(number)/\(transport)"
         guard self["ports_known"] == "yes" else {
             return row(id, title, "ss недоступен: состояние порта неизвестно.", .unknown)
@@ -201,8 +207,20 @@ private struct PreflightFacts {
             if self["nginx_shared"] == "yes", id == "tcp_80" || id == "tcp_443" {
                 return row(id, title, "Порт используется действующим Nginx. При подготовке плана установщик проверит конфигурацию для \(domain).", .warning)
             }
+            if id == "tcp_443", self["amnezia_sni"] == "unavailable" {
+                return row(id, title, "Порт использует Amnezia. Для разделения трафика по SNI нужны активная служба Docker и доступ к nftables.", .blocked)
+            }
+            if id == "tcp_443", self["amnezia_sni"] == "firewall" {
+                return row(id, title, "Порт использует Amnezia. Политика INPUT может заблокировать VPN при включении SNI. Проверьте правила межсетевого экрана на VPS.", .blocked)
+            }
+            if amneziaOnHTTPS && id == "tcp_443" {
+                guard self["tcp_80"] == "free", self["tcp_19443"] == "free", self["tcp_19444"] == "free" else {
+                    return row(id, title, "Порт использует Amnezia. Для совместной работы нужны свободные порты TCP 80, 19443 и 19444.", .blocked)
+                }
+                return row(id, title, "Порт использует Amnezia. Для \(domain) можно разделить трафик по SNI через IPv4. Установщик повторно проверит условия при подготовке плана.", .warning)
+            }
             // При восстановлении существующей установки её порты уже могут прослушиваться.
-            let advisory = id == "tcp_80" || (hasExistingInstallation && !internalPort)
+            let advisory = (id == "tcp_80" && !amneziaOnHTTPS) || (hasExistingInstallation && !internalPort)
             return row(id, title, "Порт используется другой службой. Для продолжения установки необходимо настроить совместную работу сервисов. Изменения не вносились.",
                        advisory ? .warning : .blocked)
         default: return row(id, title)

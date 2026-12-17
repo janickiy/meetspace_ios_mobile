@@ -4,15 +4,16 @@ import MeetSpaceInstaller
 import Testing
 @testable import MeetSpaceFeatures
 
-@Test func installerAutomaticStatusKeepsProgressVisibleUntilResponse() async throws {
+@Test(arguments: [false, true])
+func installerAutomaticStatusKeepsProgressVisibleUntilResponse(amneziaSNI: Bool) async throws {
     let suite = "meetspace.installer.features-tests." + UUID().uuidString
     let defaults = try #require(UserDefaults(suiteName: suite))
-    let repository = InstallerRepository(transport: InstallerFixtureTransport(), defaults: defaults)
+    let repository = InstallerRepository(transport: InstallerFixtureTransport(amneziaSNI: amneziaSNI), defaults: defaults)
     defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
-    try await verifyAutomaticStatus(repository: repository)
+    try await verifyAutomaticStatus(repository: repository, amneziaSNI: amneziaSNI)
 }
 
-@MainActor private func verifyAutomaticStatus(repository: InstallerRepository) async throws {
+@MainActor private func verifyAutomaticStatus(repository: InstallerRepository, amneziaSNI: Bool) async throws {
     let wizard = InstallerModel(repository: repository)
 
     func wait(for step: InstallerModel.Step) async throws {
@@ -20,7 +21,15 @@ import Testing
         while (wizard.busy || wizard.step != step) && wizard.error == nil && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(5))
         }
-        try #require(wizard.step == step && !wizard.busy, "Ошибка установщика: \(wizard.error ?? "—")")
+        try #require(wizard.step == step && !wizard.busy && wizard.error == nil, "Ошибка установщика: \(wizard.error ?? "—")")
+    }
+
+    func confirmStandardPlan() {
+        wizard.adminPassword = "fixture-admin-password"
+        wizard.adminRepeat = wizard.adminPassword
+        wizard.dockerConfirmed = true
+        wizard.acmeConfirmed = true
+        wizard.planConfirmed = true
     }
 
     wizard.host = "203.0.113.10"
@@ -37,11 +46,32 @@ import Testing
     wizard.step = .options
     wizard.requestPlan()
     try await wait(for: .plan)
-    wizard.adminPassword = "fixture-admin-password"
-    wizard.adminRepeat = wizard.adminPassword
-    wizard.dockerConfirmed = true
-    wizard.acmeConfirmed = true
-    wizard.planConfirmed = true
+    confirmStandardPlan()
+    #expect(!wizard.amneziaSNIConfirmed)
+    if amneziaSNI {
+        try #require(wizard.plan?.amneziaSNIPort == 19443)
+        #expect(!wizard.canApply)
+        wizard.apply()
+        #expect(!wizard.busy && wizard.ticket == nil && wizard.step == .plan)
+        #expect(try await repository.pending() == nil)
+
+        wizard.amneziaSNIConfirmed = true
+        #expect(wizard.canApply)
+        wizard.requestPlan()
+        try await wait(for: .plan)
+        #expect(!wizard.amneziaSNIConfirmed)
+        confirmStandardPlan()
+        #expect(!wizard.canApply)
+        wizard.amneziaSNIConfirmed = true
+        try #require(wizard.goBack())
+        #expect(!wizard.amneziaSNIConfirmed && wizard.plan == nil)
+        wizard.requestPlan()
+        try await wait(for: .plan)
+        confirmStandardPlan()
+        #expect(!wizard.canApply)
+        wizard.amneziaSNIConfirmed = true
+    }
+    try #require(wizard.canApply)
     wizard.apply()
     try await wait(for: .progress)
 

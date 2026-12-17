@@ -91,6 +91,15 @@ public actor InstallerRepository {
                 throw InstallerFailure.response
             }
         }
+        // A probe that predates SNI can omit the entire group, never one of its fields.
+        if values["amnezia_sni"] != nil || values["tcp_19443"] != nil || values["tcp_19444"] != nil {
+            guard let sni = values["amnezia_sni"], ["yes", "no", "firewall", "unavailable"].contains(sni),
+                  let frontend = values["tcp_19443"], ["busy", "free"].contains(frontend),
+                  let loopback = values["tcp_19444"], ["busy", "free"].contains(loopback),
+                  sni == "no" || values["nginx_shared"] != "yes" else {
+                throw InstallerFailure.response
+            }
+        }
         return values
     }
     /// Запрашивает план установки и проверяет его соответствие выбранным параметрам.
@@ -102,6 +111,7 @@ public actor InstallerRepository {
     public func plan(_ endpoint: InstallerEndpoint, credentials: InstallerCredentials, key: InstallerHostKey, options: InstallerOptions) async throws -> InstallerPlan {
         var requested = try options.validated()
         requested.allowSharedNginx = true
+        requested.allowAmneziaSNI = true
         return try await requestPlan(endpoint, credentials: credentials, key: key, options: requested, bundle: InstallerBundle())
     }
 
@@ -110,7 +120,7 @@ public actor InstallerRepository {
         let bundle = try InstallerBundle(for: ticket.plan)
         let result = try await requestPlan(ticket.endpoint, credentials: credentials, key: ticket.key,
                                            options: ticket.plan.options, bundle: bundle)
-        if bundle.revision == .legacy && result.existingJobID == nil {
+        if bundle.revision != .current && result.existingJobID == nil {
             return try await plan(ticket.endpoint, credentials: credentials, key: ticket.key, options: ticket.plan.options)
         }
         return result
@@ -132,11 +142,19 @@ public actor InstallerRepository {
     ///   - acme: Согласие с условиями выдачи сертификата ACME.
     ///   - adminPassword: Пароль для создаваемой учётной записи администратора.
     ///   - smtpPassword: Пароль SMTP-сервера, если настроена отправка почты.
-    public func apply(_ ticket: InstallerTicket, credentials: InstallerCredentials, docker: Bool, acme: Bool, adminPassword: String, smtpPassword: String?) async throws -> InstallerStatus {
+    ///   - confirmAmneziaSNI: Отдельное согласие на совместное использование порта 443 с Amnezia.
+    public func apply(_ ticket: InstallerTicket, credentials: InstallerCredentials, docker: Bool, acme: Bool,
+                      adminPassword: String, smtpPassword: String?, confirmAmneziaSNI: Bool = false) async throws -> InstallerStatus {
         guard ticket.plan.expiresAt > Date() else { throw InstallerFailure.expired }
         let bundle = try InstallerBundle(for: ticket.plan)
         guard acme, !ticket.plan.requiresDocker || docker, InstallerOptions.validAdminPassword(adminPassword) else { throw InstallerFailure.invalid("Подтвердите план и проверьте пароль администратора.") }
         var body: [String:Any] = ["plan":try JSONSerialization.jsonObject(with: ticket.plan.json),"jobId":ticket.jobID,"confirmedPlanHash":ticket.plan.hash,"confirmDockerInstall":docker,"acceptAcmeTerms":acme,"adminPassword":adminPassword]
+        if ticket.plan.amneziaSNIPort != nil {
+            guard confirmAmneziaSNI else {
+                throw InstallerFailure.invalid(installerErrorMessage("AMNEZIA_SNI_CONSENT_REQUIRED"))
+            }
+            body["acceptAmneziaSNI"] = true
+        }
         if ticket.plan.options.smtp != nil {
             guard let password = smtpPassword, !password.isEmpty, password.utf8.count <= 4096, !password.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\0" }) else { throw InstallerFailure.invalid("Введите пароль SMTP.") }
             body["smtpPassword"] = password
@@ -211,6 +229,20 @@ public func installerErrorMessage(_ code: String) -> String {
         "Проверьте DNS: домен должен указывать только на публичный IPv4 этого VPS, без CDN и AAAA-записи."
     case "PORT_OCCUPIED":
         "Необходимый порт занят. Проверьте службы и порты на сервере."
+    case "AMNEZIA_SNI_CONSENT_REQUIRED":
+        "Подтвердите совместное использование порта 443 с Amnezia."
+    case "AMNEZIA_CHANGED":
+        "Контейнер Amnezia или его порт изменился. Получите и проверьте новый план установки."
+    case "SNI_UNAVAILABLE":
+        "Не удалось настроить общий порт 443. Проверьте, что публичный IPv4 назначен серверу и доступны Docker, systemd и nftables."
+    case "SNI_FIREWALL":
+        "Межсетевой экран VPS может заблокировать доступ к VPN после перенаправления TCP 443. Нужна ручная проверка правил INPUT. Установщик не меняет политику межсетевого экрана."
+    case "SNI_CONFLICT":
+        "Совместному использованию порта 443 мешает другая служба или сетевое правило. Проверьте правила перенаправления и порты 19443 и 19444."
+    case "SNI_PROXY_FAILED":
+        "Служба маршрутизации Nginx stream не запустилась или не прошла проверку. Проверьте состояние службы meetspace-sni."
+    case "SNI_ROLLBACK_FAILED":
+        "Не удалось автоматически восстановить настройки порта 443. Перед повторной установкой вручную проверьте службу meetspace-sni и таблицу nftables ip meetspace_sni."
     case "NGINX_DOMAIN_OCCUPIED":
         "Для выбранного домена уже есть конфигурация Nginx. Проверьте её или укажите свободное имя."
     case "NGINX_SHARED_UNAVAILABLE", "NGINX_RELOAD_FAILED":

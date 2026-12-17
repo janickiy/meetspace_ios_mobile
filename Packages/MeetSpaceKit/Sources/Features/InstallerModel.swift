@@ -23,6 +23,7 @@ import MeetSpaceInstaller
     public var planConfirmed = false
     public var dockerConfirmed = false
     public var acmeConfirmed = false
+    public var amneziaSNIConfirmed = false
     public private(set) var key: InstallerHostKey?
     public private(set) var keyChanged = false
     public private(set) var facts: [String:String] = [:]
@@ -37,6 +38,9 @@ import MeetSpaceInstaller
     @ObservationIgnored private var operation: Task<Void,Never>?
     @ObservationIgnored private var epoch = UUID()
     @ObservationIgnored private var accessExpiry: Date?
+    #if DEBUG
+    @ObservationIgnored private var prefillFixturePasswords = false
+    #endif
     /// Создаёт модель мастера установки с указанным или стандартным репозиторием.
     /// - Parameter repository: Репозиторий установки, используемый для операций SSH и хранения задания.
     public init(repository: InstallerRepository? = nil) {
@@ -46,7 +50,14 @@ import MeetSpaceInstaller
            let defaults = UserDefaults(suiteName: "meetspace.installer.ui-fixture") {
             defaults.removePersistentDomain(forName: "meetspace.installer.ui-fixture")
             let sharedNginx = ProcessInfo.processInfo.arguments.contains("-installer-shared-nginx")
-            self.repository = InstallerRepository(transport: InstallerFixtureTransport(sharedNginx: sharedNginx), defaults: defaults)
+            let amneziaSNI = ProcessInfo.processInfo.arguments.contains("-installer-amnezia-sni")
+            let transport = InstallerFixtureTransport(sharedNginx: sharedNginx, amneziaSNI: amneziaSNI)
+            self.repository = InstallerRepository(transport: transport, defaults: defaults)
+            // The SNI UI test exercises consent independently of the system password keyboard.
+            if amneziaSNI {
+                prefillFixturePasswords = true
+                password = UUID().uuidString
+            }
             return
         }
         #endif
@@ -79,8 +90,7 @@ import MeetSpaceInstaller
             step = .preflight
         case .plan:
             plan = nil
-            adminPassword = ""; adminRepeat = ""; smtpPassword = ""
-            planConfirmed = false; dockerConfirmed = false; acmeConfirmed = false
+            resetPlanReview()
             step = .options
         default: return false
         }
@@ -95,6 +105,7 @@ import MeetSpaceInstaller
     /// Восстанавливает сохранённое задание установки и связанные с ним параметры мастера.
     public func restore() async {
         do { if let saved = try await repository.pending() {
+            resetPlanReview()
             ticket = saved; plan = saved.plan; options = saved.plan.options; domain = options.domain
             host = saved.endpoint.host; port = String(saved.endpoint.port); user = saved.endpoint.user; key = saved.key
             stale = true; step = .progress
@@ -168,17 +179,31 @@ import MeetSpaceInstaller
     public func requestPlan() {
         run { [self] in
             guard let key else { throw InstallerFailure.response }
+            resetPlanReview()
             options.smtp = smtpEnabled ? smtp : nil
             let result = try await repository.plan(endpoint(), credentials: access(), key: key, options: options)
             try Task.checkCancellation(); plan = result; options = result.options
-            adminPassword = ""; adminRepeat = ""; smtpPassword = ""; planConfirmed = false; dockerConfirmed = false; acmeConfirmed = false
             if let existing = result.existingJobID {
                 let saved = try InstallerTicket(endpoint: endpoint(), key: key, plan: result, jobID: existing)
                 try await repository.remember(saved); ticket = saved; stale = true; step = .progress
-            } else { step = .plan }
+            } else {
+                #if DEBUG
+                if prefillFixturePasswords {
+                    adminPassword = UUID().uuidString
+                    adminRepeat = adminPassword
+                }
+                #endif
+                step = .plan
+            }
         }
     }
-    public var canApply: Bool { !busy && planConfirmed && acmeConfirmed && (plan?.requiresDocker != true || dockerConfirmed) && InstallerOptions.validAdminPassword(adminPassword) && adminPassword == adminRepeat && (options.smtp == nil || !smtpPassword.isEmpty) }
+    public var canApply: Bool {
+        guard step == .plan, let plan, ticket == nil, !busy else { return false }
+        return planConfirmed && acmeConfirmed && (!plan.requiresDocker || dockerConfirmed)
+            && (plan.amneziaSNIPort == nil || amneziaSNIConfirmed)
+            && InstallerOptions.validAdminPassword(adminPassword) && adminPassword == adminRepeat
+            && (plan.options.smtp == nil || !smtpPassword.isEmpty)
+    }
     /// Запускает подтверждённый план и сохраняет данные задания для последующего восстановления.
     public func apply() {
         guard canApply, let plan, let key else { return }
@@ -186,7 +211,9 @@ import MeetSpaceInstaller
             let saved = try InstallerTicket(endpoint: endpoint(), key: key, plan: plan)
             try await repository.remember(saved); ticket = saved; step = .progress; stale = true
             let admin = adminPassword, mail = smtpPassword; adminPassword = ""; adminRepeat = ""; smtpPassword = ""
-            status = try await repository.apply(saved, credentials: access(), docker: dockerConfirmed, acme: acmeConfirmed, adminPassword: admin, smtpPassword: mail)
+            status = try await repository.apply(saved, credentials: access(), docker: dockerConfirmed, acme: acmeConfirmed,
+                                                adminPassword: admin, smtpPassword: mail,
+                                                confirmAmneziaSNI: plan.amneziaSNIPort != nil && amneziaSNIConfirmed)
             try Task.checkCancellation(); stale = false; step = status?.state == "completed" ? .complete : .progress
         }
     }
@@ -233,14 +260,14 @@ import MeetSpaceInstaller
         run { [self] in
             let fresh = try await repository.recoverPlan(previous, credentials: access())
             try Task.checkCancellation()
+            resetPlanReview()
             if let existing = fresh.existingJobID {
                 let recovered = InstallerTicket(endpoint: previous.endpoint, key: previous.key, plan: fresh, jobID: existing)
                 try await repository.remember(recovered); ticket = recovered; plan = fresh; stale = true; step = .progress
             } else {
                 // Read-only server plan confirmed no managed job. A NEW explicit confirmation is required.
                 await repository.forget(); ticket = nil; status = nil; plan = fresh; options = fresh.options
-                adminPassword = ""; adminRepeat = ""; smtpPassword = ""
-                planConfirmed = false; dockerConfirmed = false; acmeConfirmed = false; stale = false; step = .plan
+                stale = false; step = .plan
             }
         }
     }
@@ -250,8 +277,17 @@ import MeetSpaceInstaller
     public func cancelLocalOperation() { epoch = UUID(); operation?.cancel(); operation = nil; busy = false; clearSecrets(); stale = ticket != nil }
     /// Прекращает локальную работу мастера и опрос состояния задания.
     public func detach() { cancelLocalOperation() }
+    /// Согласия действуют только для одного просмотренного плана.
+    private func resetPlanReview() {
+        adminPassword = ""; adminRepeat = ""; smtpPassword = ""
+        planConfirmed = false; dockerConfirmed = false; acmeConfirmed = false
+        amneziaSNIConfirmed = false
+    }
     /// Удаляет введённые пароли, приватный ключ и временные данные SSH из модели.
-    private func clearSecrets() { credentials = nil; password = ""; privateKey = ""; passphrase = ""; adminPassword = ""; adminRepeat = ""; smtpPassword = ""; accessExpiry = nil }
+    private func clearSecrets() {
+        credentials = nil; password = ""; privateKey = ""; passphrase = ""; accessExpiry = nil
+        resetPlanReview()
+    }
     /// Убирает сведения о завершённой установке из хранилища и очищает секреты.
     public func forgetCompleted() async { guard status?.state == "completed" else { return }; await repository.forget(); ticket = nil; clearSecrets() }
 }

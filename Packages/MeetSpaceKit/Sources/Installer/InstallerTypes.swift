@@ -65,8 +65,9 @@ public struct InstallerOptions: Codable, Sendable, Equatable {
     public var acmeEmail = ""
     public var imageMode = "source"
     public var imageRelease: String? = nil
-    // Absent from previously saved tickets. Only a new plan can opt into shared Nginx.
+    // Absent from older tickets. These flags enable planning, not applying server changes.
     var allowSharedNginx: Bool?
+    var allowAmneziaSNI: Bool?
     public var admin = Admin()
     public var smtp: SMTP? = nil
     /// Создаёт настройки новой установки со значениями по умолчанию.
@@ -121,6 +122,7 @@ public struct InstallerPlan: Codable, Sendable, Equatable {
     public let existingJobID: String?
     public let existingPlanHash: String?
     public let nginxProxyPort: Int?
+    public let amneziaSNIPort: Int?
 }
 public struct InstallerTicket: Codable, Sendable, Equatable {
     public let endpoint: InstallerEndpoint

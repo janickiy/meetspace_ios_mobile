@@ -42,7 +42,24 @@ if limited systemctl is-active --quiet nginx && printf '%s\n' "${tcp_rows:-}" | 
   nginx_shared=yes
 fi
 emit nginx_shared "$nginx_shared"
-for p in 80 443 3478 5349 50010 19080; do
+# Do not read a container's environment or secrets. Only the known, running
+# Amnezia deployment with a published IPv4 TCP socket is a candidate.
+amnezia_sni=no
+if [ "$nginx_shared" = no ] && printf '%s\n' "${tcp_rows:-}" | awk '
+  $4 ~ /:443$/ { if ($4=="0.0.0.0:443") found=1; if ($0 !~ /"docker-proxy",pid=/) foreign=1 }
+  END { exit !(found && !foreign) }' &&
+  limited docker inspect --type container --format '{{.Name}} {{.State.Running}} {{range $k, $rows := .NetworkSettings.Ports}}{{range $rows}}{{printf "%s=%s:%s " $k .HostIp .HostPort}}{{end}}{{end}}' amnezia-xray 2>/dev/null |
+    grep -Eq '^/amnezia-xray true (.* )?[0-9]+/tcp=0\.0\.0\.0:443( |$)'; then
+  if ! limited systemctl is-active --quiet docker.service || ! limited nft list tables >/dev/null 2>&1; then
+    amnezia_sni=unavailable
+  elif limited iptables -S INPUT 2>/dev/null | grep -qx -- '-P INPUT DROP'; then
+    amnezia_sni=firewall
+  else
+    amnezia_sni=yes
+  fi
+fi
+emit amnezia_sni "$amnezia_sni"
+for p in 80 443 3478 5349 50010 19080 19443 19444; do
   if printf '%s\n' "$tcp_ports" | grep -qx "$p"; then emit "tcp_$p" busy; else emit "tcp_$p" free; fi
 done
 for p in 3478 50010; do

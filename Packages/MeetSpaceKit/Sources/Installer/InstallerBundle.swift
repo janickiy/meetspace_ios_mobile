@@ -3,7 +3,8 @@ import Security
 
 struct InstallerBundle {
     enum Revision: String {
-        case current = "316fdb69738220300c3b38a5fc0b0ba091906ebcca1555a04707d86523f9824d"
+        case current = "3e3c96d4405a4ebff2d0c8c57dc1e7eeec0f8fb41a417df49da558e6d6846eaf"
+        case nginxLegacy = "316fdb69738220300c3b38a5fc0b0ba091906ebcca1555a04707d86523f9824d"
         case legacy = "144333d90e2dff3de2ab16d9d69a4de2a5895a925edf9d2043ce35a60139143b"
     }
 
@@ -22,7 +23,11 @@ struct InstallerBundle {
     /// Загружает ресурсы установщика, проверяет контрольные суммы и подпись манифеста.
     init(revision: Revision = .current) throws {
         self.revision = revision
-        let directory = revision == .legacy ? "legacy-0.6.22" : nil
+        let directory: String? = switch revision {
+        case .current: nil
+        case .nginxLegacy: "legacy-0.6.23"
+        case .legacy: "legacy-0.6.22"
+        }
         files = try [
             "runner.py": resource("runner.py", subdirectory: directory),
             "release.json": resource("release.json", subdirectory: directory),
@@ -31,7 +36,7 @@ struct InstallerBundle {
             "docker.asc": resource("docker.asc")
         ]
         manifest = try object(files["release.json"]!)
-        // Android 87f5f52 and its signed 0.6.22 recovery bundle share the same trust root.
+        // The iOS SNI recipe and both recovery bundles use the same publisher key.
         guard sha(files["trust-root.pem"]!) == "9f16201125cd17dc9fb90a7579e78589c76ecbfdb1ee80df3428ee34d6b90dfc",
               sha(files["runner.py"]!) == revision.rawValue,
               manifest["runnerSha256"] as? String == revision.rawValue,
@@ -60,8 +65,8 @@ struct InstallerBundle {
     /// Проверяет комплектный сценарий диагностики перед запуском с привилегиями на сервере.
     /// - Parameter data: Байты preflight.sh из бандла приложения.
     static func verifiedPreflightScript(_ data: Data) throws -> Data {
-        // This digest is pinned to the same reviewed Android revision as the signed installer.
-        guard sha(data) == "afa7fb68a7bfe7ef33fa13c0ce48865ff79e938735d7579881837654bd8c9659" else {
+        // The read-only probe is pinned separately from the signed application recipe.
+        guard sha(data) == "0631d6ec333099a75b1edf06292fdafdcda830799bf86a5846fd9559553be0da" else {
             throw InstallerFailure.response
         }
         return data
@@ -89,16 +94,29 @@ struct InstallerBundle {
               commit.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil,
               let expiry = value["expiresAt"] as? Double, let docker = value["docker"] as? [String:Any], let installed = docker["installed"] as? Bool else { throw InstallerFailure.response }
         let options = try JSONDecoder().decode(InstallerOptions.self, from: canonical(optionsValue)).validated()
-        let nginxProxyPort: Int?
+        var nginxProxyPort: Int?
+        var amneziaSNIPort: Int?
         if let ingress = value["ingress"] {
-            guard revision == .current, options.allowSharedNginx == true,
-                  let settings = ingress as? [String: Any], Set(settings.keys) == ["mode", "loopbackPort"],
-                  settings["mode"] as? String == "nginx",
-                  let port = settings["loopbackPort"] as? Int, port == 19080,
-                  options.admin.httpsPort != port else { throw InstallerFailure.response }
-            nginxProxyPort = port
-        } else {
-            nginxProxyPort = nil
+            guard let settings = ingress as? [String: Any] else { throw InstallerFailure.response }
+            switch settings["mode"] as? String {
+            case "nginx":
+                guard revision != .legacy, options.allowSharedNginx == true,
+                      Set(settings.keys) == ["mode", "loopbackPort"],
+                      let port = settings["loopbackPort"] as? Int, port == 19080,
+                      options.admin.httpsPort != port else { throw InstallerFailure.response }
+                nginxProxyPort = port
+            case "amnezia-sni":
+                guard revision == .current, options.allowAmneziaSNI == true,
+                      Set(settings.keys) == ["mode", "loopbackPort", "frontendPort", "containerID"],
+                      let frontend = settings["frontendPort"] as? Int, frontend == 19443,
+                      let backend = settings["loopbackPort"] as? Int, backend == 19444,
+                      let id = settings["containerID"] as? String, id.utf8.count == 64,
+                      id.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
+                      ![frontend, backend].contains(options.admin.httpsPort) else { throw InstallerFailure.response }
+                amneziaSNIPort = frontend
+            default:
+                throw InstallerFailure.response
+            }
         }
         var effective = manifest
         if let lock = value["sourceLock"] as? [String:Any] {
@@ -129,6 +147,6 @@ struct InstallerBundle {
         return InstallerPlan(json: data, hash: hash, commit: commit, version: version, architecture: architecture,
             resourceProfile: value["resourceProfile"] as? String ?? "standard", requiresDocker: !installed || docker["installCompose"] as? Bool == true || docker["installBuildx"] as? Bool == true,
             expiresAt: Date(timeIntervalSince1970: expiry), options: options, existingJobID: value["existingJobId"] as? String,
-            existingPlanHash: value["existingPlanHash"] as? String, nginxProxyPort: nginxProxyPort)
+            existingPlanHash: value["existingPlanHash"] as? String, nginxProxyPort: nginxProxyPort, amneziaSNIPort: amneziaSNIPort)
     }
 }

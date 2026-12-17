@@ -25,6 +25,16 @@ import Testing
     #expect(installerErrorMessage("HTTPS_READINESS").contains("доступность портов 80/443"))
 }
 
+@Test func installerExplainsAmneziaConsentAndRecoveryErrors() {
+    #expect(installerErrorMessage("AMNEZIA_SNI_CONSENT_REQUIRED").contains("Подтвердите"))
+    #expect(installerErrorMessage("AMNEZIA_CHANGED").contains("новый план"))
+    #expect(installerErrorMessage("SNI_FIREWALL").contains("INPUT"))
+    #expect(installerErrorMessage("SNI_UNAVAILABLE").contains("nftables"))
+    #expect(installerErrorMessage("SNI_CONFLICT").contains("19443 и 19444"))
+    #expect(installerErrorMessage("SNI_PROXY_FAILED").contains("Nginx stream"))
+    #expect(installerErrorMessage("SNI_ROLLBACK_FAILED").contains("ip meetspace_sni"))
+}
+
 @Test func installerMessagesUseTheCurrentPlatformAndOnlyEchoValidCodes() {
     for code in ["PREBUILT_INCOMPATIBLE", "INVALID_REQUEST", "SOURCE_INCOMPATIBLE", "UNPINNED_BASE_IMAGE"] {
         #expect(installerErrorMessage(code).contains("приложение для iOS"))

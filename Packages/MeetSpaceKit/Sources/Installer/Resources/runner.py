@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """MeetSpace source installer v1. JSON control protocol, no credentials in output.
 
-The SSH bootstrap supplies trusted source/key/manifest bytes from the signed APK.
+The SSH bootstrap supplies trusted source/key/manifest bytes from the application bundle.
 After apply the same files live in a root-owned directory. Never executes config.
 """
 import base64
@@ -41,6 +41,9 @@ APP_SERVICES = ("api", "media-worker", "record-worker", "product-worker", "front
 PORTS = {"tcp": [80, 443, 3478, 5349, 50010], "udp": [3478, 50010] + list(range(49160, 49260))}
 NGINX_SITE_DIRECTORY = pathlib.Path("/etc/nginx/sites-enabled")
 NGINX_LOOPBACK_PORT = 19080
+SNI_FRONT = 19443
+SNI_HTTPS = 19444
+SNI_UNIT = pathlib.Path("/etc/systemd/system/meetspace-sni.service")
 SOURCE_POLICY = "github-default-branch-v1"
 PREBUILT_POLICY = "github-prebuilt-v1"
 PREBUILT_SERVICES = (*APP_SERVICES, "postgres", "redis", "rabbitmq", "coturn", "prometheus")
@@ -352,8 +355,18 @@ def manifest_for_plan(recipe, plan):
     if plan.get("hash") != digest(canonical(contents)):
         fail("PLAN_CHANGED")
     plan_resource_profile(plan)
-    if "ingress" in plan and plan["ingress"] != {"mode": "nginx", "loopbackPort": NGINX_LOOPBACK_PORT}:
-        fail("PLAN_CHANGED")
+    if "ingress" in plan:
+        ingress = plan["ingress"]
+        if not isinstance(ingress, dict):
+            fail("PLAN_CHANGED")
+        if ingress.get("mode") == "amnezia-sni":
+            options = plan.get("options", {})
+            if (options.get("allowAmneziaSNI") is not True
+                    or options.get("admin", {}).get("httpsPort") in (SNI_FRONT, SNI_HTTPS)
+                    or ingress != sni_ingress(ingress.get("containerID"))):
+                fail("PLAN_CHANGED")
+        elif ingress != {"mode": "nginx", "loopbackPort": NGINX_LOOPBACK_PORT}:
+            fail("PLAN_CHANGED")
     if "sourceLock" in plan:
         if plan.get("recipeSha256") != digest(canonical(recipe)):
             fail("PLAN_CHANGED")
@@ -781,7 +794,7 @@ def plan_resource_profile(plan):
 
 def validate_options(options, manifest):
     if (not isinstance(options, dict) or not {"domain", "publicIpv4"}.issubset(options)
-            or set(options) - {"domain", "publicIpv4", "acmeEmail", "smtp", "admin", "imageMode", "imageRelease", "allowSharedNginx"}):
+            or set(options) - {"domain", "publicIpv4", "acmeEmail", "smtp", "admin", "imageMode", "imageRelease", "allowSharedNginx", "allowAmneziaSNI"}):
         fail("INVALID_REQUEST")
     domain = options["domain"]
     if not isinstance(domain, str) or len(domain) > 253 or domain != domain.lower() or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", domain):
@@ -804,10 +817,11 @@ def validate_options(options, manifest):
     if not isinstance(email, str) or (email and (len(email) > 254 or not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}", email))):
         fail("INVALID_EMAIL")
     normalized = {"domain": domain, "publicIpv4": str(ip), "acmeEmail": email}
-    if "allowSharedNginx" in options:
-        if type(options["allowSharedNginx"]) is not bool:
-            fail("INVALID_REQUEST")
-        normalized["allowSharedNginx"] = options["allowSharedNginx"]
+    for flag in ("allowSharedNginx", "allowAmneziaSNI"):
+        if flag in options:
+            if type(options[flag]) is not bool:
+                fail("INVALID_REQUEST")
+            normalized[flag] = options[flag]
     mode = image_mode(options)
     if "imageMode" in options:
         normalized["imageMode"] = mode
@@ -1098,6 +1112,239 @@ def check_nginx_domain(options, *, installed=False):
         fail("NGINX_SHARED_UNAVAILABLE")
 
 
+def sni_ingress(identifier):
+    if not isinstance(identifier, str) or not re.fullmatch(r"[a-f0-9]{64}", identifier):
+        fail("PLAN_CHANGED")
+    return {"mode": "amnezia-sni", "frontendPort": SNI_FRONT, "loopbackPort": SNI_HTTPS, "containerID": identifier}
+
+
+def sni_nginx_config(domain, public_ip):
+    # No TLS keys at the router. No wildcard, regex, HTTP parsing or PROXY headers:
+    # the original ClientHello must reach the selected service intact.
+    options = validate_options({"domain": domain, "publicIpv4": public_ip}, {"profile": "integration-v1"})
+    return f"""daemon off;
+worker_processes 1;
+pid /tmp/nginx.pid;
+error_log stderr warn;
+events {{ worker_connections 4096; }}
+stream {{
+    map_hash_bucket_size 512;
+    map $ssl_preread_server_name $backend {{
+        {options['domain']} 127.0.0.1:{SNI_HTTPS};
+        default 127.0.0.1:443;
+    }}
+    server {{
+        listen {options['publicIpv4']}:{SNI_FRONT};
+        ssl_preread on;
+        preread_timeout 10s;
+        preread_buffer_size 64k;
+        proxy_connect_timeout 5s;
+        proxy_timeout 1h;
+        proxy_pass $backend;
+    }}
+}}
+"""
+
+
+def sni_nft_guard(public_ip, value):
+    # Protect the frontend before it binds. Local probes are allowed, public
+    # packets must have arrived via the 443 DNAT, never directly on 19443.
+    ip = str(ipaddress.IPv4Address(public_ip))
+    owner = "job_" + job_id(value).replace("-", "")
+    return f"""create table ip meetspace_sni
+add chain ip meetspace_sni {owner}
+add chain ip meetspace_sni guard {{ type filter hook input priority -10; policy accept; }}
+add rule ip meetspace_sni guard iifname != "lo" ip daddr {ip} tcp dport {SNI_FRONT} ct original proto-dst 443 ct status dnat accept
+add rule ip meetspace_sni guard iifname != "lo" ip daddr {ip} tcp dport {SNI_FRONT} drop
+"""
+
+
+def sni_nft_routes(public_ip):
+    # Run before Docker's dstnat (-100). An exact destination is essential:
+    # 127.0.0.1:443 is the unmodified VPN backend and must never recurse.
+    ip = str(ipaddress.IPv4Address(public_ip))
+    return "".join(
+        f"add chain ip meetspace_sni {hook} {{ type nat hook {hook} priority -105; policy accept; }}\n"
+        f"add rule ip meetspace_sni {hook} ip daddr {ip} tcp dport 443 dnat to {ip}:{SNI_FRONT}\n"
+        for hook in ("prerouting", "output")
+    )
+
+
+def amnezia_container():
+    # Request only public identity / live port mappings, never env, mounts or VPN credentials.
+    template = '{"id":{{json .Id}},"name":{{json .Name}},"running":{{json .State.Running}},"ports":{{json .NetworkSettings.Ports}}}'
+    info = strict_json(run(["docker", "inspect", "--type", "container", "--format", template, "amnezia-xray"],
+                           capture=True, code="AMNEZIA_CHANGED"))
+    ports = info.get("ports") or {}
+    if (info.get("name") != "/amnezia-xray" or info.get("running") is not True
+            or not isinstance(ports, dict) or not re.fullmatch(r"[a-f0-9]{64}", info.get("id") or "")
+            or not any(key.endswith("/tcp") and {"HostIp": "0.0.0.0", "HostPort": "443"} in (bindings or [])
+                       for key, bindings in ports.items())):
+        fail("AMNEZIA_CHANGED")
+    return info["id"]
+
+
+def sni_listeners():
+    sockets = run(["ss", "-H", "-ltnp"], capture=True, code="PORT_CHECK_UNAVAILABLE")
+    listeners = []
+    for row in sockets.decode("ascii", "replace").splitlines():
+        fields = row.split(maxsplit=5)
+        if len(fields) < 5:
+            fail("PORT_CHECK_UNAVAILABLE")
+        if fields[3].endswith(":443"):
+            names = re.findall(r'\("([^"]+)",pid=\d+', fields[5]) if len(fields) > 5 else []
+            if set(names) != {"docker-proxy"}:
+                fail("PORT_OCCUPIED")
+            listeners.append(fields[3])
+    return "0.0.0.0:443" in listeners
+
+
+def check_sni_host(options):
+    ip = options["publicIpv4"]
+    addresses = run(["ip", "-o", "-4", "addr", "show"], capture=True, code="SNI_UNAVAILABLE")
+    if ip not in re.findall(r"\binet ([0-9.]+)/", addresses.decode("ascii", "replace")):
+        fail("SNI_UNAVAILABLE")
+    if options.get("admin", {}).get("httpsPort") in (SNI_FRONT, SNI_HTTPS):
+        fail("INVALID_ADMIN")
+    run(["systemctl", "is-active", "--quiet", "docker.service"], code="SNI_UNAVAILABLE")
+    # An ACCEPT in our own chain cannot override a later INPUT policy. Do
+    # not risk a working VPN on hosts with restrictive nftables/UFW rules.
+    chains = strict_json(run(["nft", "-j", "list", "chains"], capture=True, code="SNI_UNAVAILABLE"))
+    if not isinstance(chains.get("nftables"), list):
+        fail("SNI_UNAVAILABLE")
+    for item in chains["nftables"]:
+        chain = item.get("chain", {})
+        if (chain.get("family") in ("ip", "inet") and chain.get("hook") == "input"
+                and chain.get("policy") == "drop"):
+            fail("SNI_FIREWALL")
+    if shutil.which("iptables"):
+        policy = run(["iptables", "-S", "INPUT"], capture=True, code="SNI_UNAVAILABLE")
+        if b"-P INPUT DROP" in policy.splitlines():
+            fail("SNI_FIREWALL")
+
+
+def detect_amnezia(options):
+    if not sni_listeners():
+        fail("PORT_OCCUPIED")
+    identifier = amnezia_container()
+    check_sni_host(options)
+    unit = run(["systemctl", "show", "-p", "LoadState", "--value", SNI_UNIT.name], capture=True, code="SNI_UNAVAILABLE")
+    if unit.strip() != b"not-found" or SNI_UNIT.exists() or SNI_UNIT.is_symlink():
+        fail("SNI_CONFLICT")
+    # nft --check validates the complete transaction without committing any rule.
+    ip = options["publicIpv4"]
+    rules = sni_nft_guard(ip, str(uuid.uuid4())) + sni_nft_routes(ip)
+    run(["nft", "--check", "-f", "-"], data=rules.encode(), code="SNI_CONFLICT")
+    return sni_ingress(identifier)
+
+
+def sni_unit(value, image):
+    # Reuse the verified MeetSpace proxy image by immutable ID. No Docker socket,
+    # credentials, TLS key or writable host directory inside this container.
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
+        fail("IMAGE_INVALID")
+    runner = "/usr/bin/python3 /opt/meetspace/installer/v1/runner.py"
+    value = job_id(value)
+    return f"""[Unit]
+Description=MeetSpace and Amnezia TCP 443 SNI router
+Requires=docker.service
+After=docker.service network-online.target nftables.service
+Wants=network-online.target
+PartOf=docker.service
+[Service]
+Type=exec
+UMask=0077
+RuntimeDirectory=meetspace-sni
+RuntimeDirectoryMode=0700
+ExecStartPre={runner} sni-prepare {value}
+ExecStart=/usr/bin/docker run --rm --pull=never --name meetspace-sni-router --label=io.meetspace.sni={value} --cidfile=/run/meetspace-sni/router.id --network=host --user=65534:65534 --read-only --tmpfs=/tmp:rw,noexec,nosuid,size=4m,mode=1777 --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=32 --memory=64m --mount=type=bind,src=/opt/meetspace/config/sni.conf,dst=/etc/nginx/nginx.conf,readonly --entrypoint=nginx {image}
+ExecStartPost={runner} sni-activate {value}
+ExecStopPost={runner} sni-cleanup {value}
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=90
+TimeoutStopSec=45
+[Install]
+WantedBy=multi-user.target
+""".encode()
+
+
+def sni_cleanup(value):
+    # The marker is per job. A failed start must never delete an existing table
+    # (or a container) belonging to another installer/service.
+    code = "SNI_ROLLBACK_FAILED"
+    tables = run(["nft", "list", "tables"], capture=True, code=code)
+    exists = b"table ip meetspace_sni" in tables.splitlines()
+    if exists:
+        owner = "job_" + job_id(value).replace("-", "")
+        run(["nft", "list", "chain", "ip", "meetspace_sni", owner], code=code)
+        # Withdraw DNAT first and keep the high port protected until this
+        # particular router exits, even if the foreground Docker CLI died.
+        chains = run(["nft", "list", "table", "ip", "meetspace_sni"], capture=True, code=code)
+        if b"chain prerouting {" in chains:
+            run(["nft", "-f", "-"], data=b"flush chain ip meetspace_sni prerouting\nflush chain ip meetspace_sni output\n", code=code)
+    cid = pathlib.Path("/run/meetspace-sni/router.id")
+    if cid.exists():
+        no_symlink(cid)
+        identifier = cid.read_text().strip()
+        if not re.fullmatch(r"[a-f0-9]{64}", identifier):
+            fail(code)
+        running = run(["docker", "ps", "-q", "--no-trunc", "--filter", "id=" + identifier,
+                       "--filter", "label=io.meetspace.sni=" + value], capture=True, code=code)
+        if running.strip() == identifier.encode():
+            run(["docker", "stop", "--time", "5", identifier], code=code)
+    if exists:
+        run(["nft", "delete", "table", "ip", "meetspace_sni"], code=code)
+
+
+def sni_verify_tls(ip, port, domain):
+    context = ssl.create_default_context()
+    deadline = time.monotonic() + 20
+    while True:
+        try:
+            with socket.create_connection((ip, port), timeout=3) as sock:
+                with context.wrap_socket(sock, server_hostname=domain) as tls:
+                    return tls.getpeercert(binary_form=True)
+        except OSError:
+            if time.monotonic() >= deadline:
+                fail("SNI_PROXY_FAILED")
+            time.sleep(0.5)
+
+
+def sni_service(action, value, recipe):
+    plan = read_json(job_directory(value) / "plan.json")
+    manifest = manifest_for_plan(recipe, plan)
+    if plan.get("ingress", {}).get("mode") != "amnezia-sni":
+        fail("PLAN_CHANGED")
+    options = validate_options(plan["options"], manifest)
+    ip, domain = options["publicIpv4"], options["domain"]
+    if amnezia_container() != plan["ingress"]["containerID"] or not sni_listeners():
+        fail("AMNEZIA_CHANGED")
+    check_sni_host(options)
+    path = ROOT / "config" / "sni.conf"
+    no_symlink(path)
+    if path.read_bytes() != sni_nginx_config(domain, ip).encode():
+        fail("CONFIG_CHANGED")
+    if action == "sni-prepare":
+        run(["nft", "-f", "-"], data=sni_nft_guard(ip, value).encode(), code="SNI_CONFLICT")
+        return
+    # Probe the new path before changing live traffic. The backend must be
+    # reachable with a valid certificate and the VPN must still accept TCP.
+    expected = sni_verify_tls("127.0.0.1", SNI_HTTPS, domain)
+    if sni_verify_tls(ip, SNI_FRONT, domain) != expected:
+        fail("SNI_PROXY_FAILED")
+    try:
+        with socket.create_connection(("127.0.0.1", 443), timeout=3):
+            pass
+    except OSError:
+        fail("AMNEZIA_CHANGED")
+    owner = "job_" + value.replace("-", "")
+    run(["nft", "list", "chain", "ip", "meetspace_sni", owner], code="SNI_CONFLICT")
+    run(["nft", "-f", "-"], data=sni_nft_routes(ip).encode(), code="SNI_PROXY_FAILED")
+    if sni_verify_tls(ip, 443, domain) != expected:
+        fail("SNI_PROXY_FAILED")
+
+
 def check_nginx_listeners():
     rows = run(["ss", "-H", "-ltnp"], capture=True, code="PORT_CHECK_UNAVAILABLE")
     public = []
@@ -1116,8 +1363,15 @@ def check_nginx_listeners():
 
 
 def detect_ingress(options):
-    if not check_nginx_listeners():
-        return None
+    try:
+        if not check_nginx_listeners():
+            return None
+    except InstallError as error:
+        if error.code == "PORT_OCCUPIED" and options.get("allowAmneziaSNI"):
+            return detect_amnezia(options)
+        raise
+    if options.get("allowSharedNginx") is False or ("allowAmneziaSNI" in options and not options.get("allowSharedNginx")):
+        fail("PORT_OCCUPIED")
     check_nginx_domain(options)
     if options.get("admin", {}).get("httpsPort") == NGINX_LOOPBACK_PORT:
         fail("INVALID_ADMIN")
@@ -1134,7 +1388,10 @@ def check_ports(options=None, ingress=None):
         fail("PORT_CHECK_UNAVAILABLE")
     for protocol, ports in planned_ports(options or {}).items():
         if protocol == "tcp" and ingress:
-            ports = [port for port in ports if port not in (80, 443)] + [ingress["loopbackPort"]]
+            if ingress["mode"] == "amnezia-sni":
+                ports = [port for port in ports if port != 443] + [SNI_FRONT, SNI_HTTPS]
+            else:
+                ports = [port for port in ports if port not in (80, 443)] + [ingress["loopbackPort"]]
         output = run(["ss", "-H", "-ln" + ("t" if protocol == "tcp" else "u")], capture=True, code="PORT_CHECK_UNAVAILABLE")
         for line in output.decode("ascii", "replace").splitlines():
             parts = line.split()
@@ -1142,6 +1399,8 @@ def check_ports(options=None, ingress=None):
                 fail("PORT_CHECK_UNAVAILABLE")
             port = parts[3].rsplit(":", 1)[-1]
             if port.isdigit() and int(port) in ports:
+                if ingress and ingress["mode"] == "amnezia-sni" and int(port) in (SNI_FRONT, SNI_HTTPS):
+                    fail("SNI_CONFLICT")
                 fail("PORT_OCCUPIED")
 
 
@@ -1210,7 +1469,8 @@ def create_plan(options, manifest, *, issued_at=None, source_lock=None, image_lo
     marker = managed_marker()
     free = disk_free()
     previous = read_json(job_directory(marker["jobId"]) / "plan.json") if marker else None
-    ingress = previous.get("ingress") if previous else detect_ingress(options) if options.get("allowSharedNginx") else None
+    shared = options.get("allowSharedNginx") or options.get("allowAmneziaSNI")
+    ingress = previous.get("ingress") if previous else detect_ingress(options) if shared else None
     if legacy_plan:
         resource_profile = "standard"
     elif resource_profile is None:
@@ -1254,7 +1514,11 @@ def create_plan(options, manifest, *, issued_at=None, source_lock=None, image_lo
             "warnings": ["source-build-not-hermetic", "docker-firewall-bypass", "external-ports-must-be-open", "no-automatic-data-rollback", "local-backup-not-offsite", "no-upstream-release-tag", "turn-restarts-on-certificate-renewal"]}
     if ingress:
         plan["ingress"] = ingress
-        plan["actions"].insert(plan["actions"].index("acme-https-wss"), "add-nginx-virtual-host-and-reload")
+        if ingress["mode"] == "amnezia-sni":
+            plan["actions"].insert(-1, "share-tcp-443-amnezia-sni")
+            plan["warnings"].extend(["sni-distinct-hostnames-required", "sni-tcp-peer-address-changes"])
+        else:
+            plan["actions"].insert(plan["actions"].index("acme-https-wss"), "add-nginx-virtual-host-and-reload")
     if "admin" in options:
         plan["actions"].insert(-1, "bootstrap-admin")
         plan["warnings"].append("admin-firewall-access")
@@ -1397,6 +1661,8 @@ def apply(request, manifest, bundle):
         fail("PLAN_CHANGED")
     recipe = manifest
     manifest = manifest_for_plan(recipe, plan)
+    if plan.get("ingress", {}).get("mode") == "amnezia-sni" and request.get("acceptAmneziaSNI") is not True:
+        fail("AMNEZIA_SNI_CONSENT_REQUIRED")
     value = job_id(request.get("jobId"))
     # Creation of the lock is itself an approved apply action; plan never creates it.
     with lock_file(pathlib.Path("/run/meetspace-installer-control.lock")):
@@ -1627,6 +1893,10 @@ class Worker:
     @property
     def shared_nginx(self):
         return getattr(self, "plan", {}).get("ingress", {}).get("mode") == "nginx"
+
+    @property
+    def amnezia_sni(self):
+        return getattr(self, "plan", {}).get("ingress", {}).get("mode") == "amnezia-sni"
 
     @property
     def challenge_directory(self):
@@ -2082,6 +2352,8 @@ server {{
                         str(ROOT / "tls") + ":/run/certs:ro", str(ROOT / "challenge") + ":/var/www/certbot:ro"], "labels": common["labels"], "logging": common["logging"]}
         if self.shared_nginx:
             services["proxy"]["ports"] = ["127.0.0.1:" + str(self.plan["ingress"]["loopbackPort"]) + ":8080"]
+        if self.amnezia_sni:
+            services["proxy"]["ports"] = ["80:80", f"127.0.0.1:{SNI_HTTPS}:443"]
         if "admin" in getattr(self, "options", {}):
             services["proxy"]["ports"].append(str(self.options["admin"]["httpsPort"]) + ":8081")
         services["postgres"] = {"image": images["postgres"], "restart": "unless-stopped", "env_file": [str(self.env_file)], "networks": private,
@@ -2314,15 +2586,16 @@ server {{
     def verify_administrator_https(self):
         if "admin" not in self.options:
             return
-        # A loopback connection with hostname verification/SNI checks this proxy,
-        # not an unrelated upstream host. It does not claim external firewall access.
+        # Verify the local admin port separately. With SNI, 127.0.0.1:443 is
+        # the VPN. The public negative test must traverse our SNI router.
         context = ssl.create_default_context()
         for port, path, expected in ((self.options["admin"]["httpsPort"], "/", 200),
                                      (self.options["admin"]["httpsPort"], "/api/v1/admin/auth/me", 401),
                                      (443, "/api/v1/admin/auth/me", 404)):
             connection = http.client.HTTPSConnection(self.options["domain"], port, timeout=15, context=context)
             try:
-                raw = socket.create_connection(("127.0.0.1", port), timeout=15)
+                host = self.options["publicIpv4"] if port == 443 and self.amnezia_sni else "127.0.0.1"
+                raw = socket.create_connection((host, port), timeout=15)
                 try:
                     connection.sock = context.wrap_socket(raw, server_hostname=self.options["domain"])
                 except BaseException:
@@ -2337,6 +2610,49 @@ server {{
                 fail("ADMIN_HTTPS_READINESS")
             finally:
                 connection.close()
+
+    @contextlib.contextmanager
+    def sni_routing(self, image):
+        if not self.amnezia_sni:
+            yield
+            return
+        value = self.directory.name
+        if amnezia_container() != self.plan["ingress"]["containerID"] or not sni_listeners():
+            fail("AMNEZIA_CHANGED")
+        dns_check(self.options)
+        self.check_cancel()
+        unit = sni_unit(value, image)
+        config = sni_nginx_config(self.options["domain"], self.options["publicIpv4"]).encode()
+        # A retry may reuse only this job's own files. Do not mask distribution
+        # units, override drop-ins or adopt someone else's running container.
+        no_symlink(SNI_UNIT)
+        if SNI_UNIT.exists() and SNI_UNIT.read_bytes() != unit:
+            fail("SNI_CONFLICT")
+        if not SNI_UNIT.exists():
+            detect_amnezia(self.options)
+        path = self.config / "sni.conf"
+        no_symlink(path)
+        if path.exists() and path.read_bytes() != config:
+            fail("SNI_CONFLICT")
+        write_atomic(path, config, 0o644)
+        write_atomic(SNI_UNIT, unit, 0o644)
+        run(["systemctl", "daemon-reload"], code="SNI_PROXY_FAILED")
+        for field, expected in (("FragmentPath", str(SNI_UNIT)), ("DropInPaths", "")):
+            actual = run(["systemctl", "show", "-p", field, "--value", SNI_UNIT.name], capture=True, code="SNI_CONFLICT")
+            if actual.decode().strip() != expected:
+                fail("SNI_CONFLICT")
+        try:
+            run(["systemctl", "start", SNI_UNIT.name], timeout=110, code="SNI_PROXY_FAILED")
+            yield
+            self.check_cancel()
+            run(["systemctl", "is-active", "--quiet", SNI_UNIT.name], code="SNI_PROXY_FAILED")
+            run(["systemctl", "enable", SNI_UNIT.name], code="SNI_PROXY_FAILED")
+        except Exception:
+            try:
+                run(["systemctl", "disable", "--now", SNI_UNIT.name], timeout=60, code="SNI_ROLLBACK_FAILED")
+            finally:
+                sni_cleanup(value)
+            raise
 
     def phase_readiness(self):
         self.wait_healthy(("postgres", "redis", "rabbitmq", "minio", "media-worker", "api", "record-worker", "product-worker", "frontend"))
@@ -2355,6 +2671,13 @@ server {{
             if self.shared_nginx and name == "proxy" and bindings.get("8080/tcp") != [
                     {"HostIp": "127.0.0.1", "HostPort": str(self.plan["ingress"]["loopbackPort"])}]:
                 fail("PRIVATE_PORT_EXPOSED")
+            if self.amnezia_sni and name == "proxy" and bindings.get("443/tcp") != [
+                    {"HostIp": "127.0.0.1", "HostPort": str(SNI_HTTPS)}]:
+                fail("PRIVATE_PORT_EXPOSED")
+        with self.sni_routing(images["proxy"]):
+            self.verify_endpoints(images)
+
+    def verify_endpoints(self, images):
         for path in ("/version", "/version.json"):
             info = self.https_json(path)
             if info.get("version") != self.manifest["version"] or info.get("commit") != self.manifest["commit"]:
@@ -2393,6 +2716,8 @@ server {{
             evidence["adminUrl"] = self.admin_environment()["ADMIN_PUBLIC_URL"]
             evidence["adminUsername"] = self.options["admin"]["username"]
             evidence["ldapConfigured"] = False
+        if self.amnezia_sni:
+            evidence["checks"].extend(["amnezia-container", "sni-tcp-routing", "sni-https-certificate"])
         if "imageLock" in self.plan:
             evidence["imageLock"] = self.plan["imageLock"]
         write_atomic(self.directory / "evidence.json", canonical(evidence))
@@ -2500,6 +2825,11 @@ def main(action, request):
     os.umask(0o077)
     if action != "apply" and isinstance(request, dict) and ({"smtpPassword", "adminPassword"} & request.keys()):
         fail("INVALID_REQUEST")
+    # Local systemd teardown must still work if certificate or release files
+    # are unreadable. It is not part of the SSH bootstrap command surface.
+    if action == "sni-cleanup" and __name__ == "__main__":
+        sni_cleanup(job_id(request))
+        return {"finished": True}
     manifest, bundle = load_bundle()
     if action == "plan":
         return plan_latest(request.get("options"), manifest)
@@ -2507,6 +2837,9 @@ def main(action, request):
         return apply(request, manifest, bundle)
     if action in ("status", "cancel", "resume"):
         return control(action, request, manifest)
+    if action in ("sni-prepare", "sni-activate") and __name__ == "__main__":
+        sni_service(action, job_id(request), manifest)
+        return {"finished": True}
     if action == "worker":
         Worker(job_id(request), manifest).execute()
         return {"finished": True}
@@ -2530,7 +2863,7 @@ def entry(action, request):
 
 if __name__ == "__main__":
     action = sys.argv[1] if len(sys.argv) > 1 else ""
-    if action in ("worker", "renew"):
+    if action in ("worker", "renew", "sni-prepare", "sni-activate", "sni-cleanup"):
         request = sys.argv[2] if len(sys.argv) == 3 else ""
     else:
         try:

@@ -243,6 +243,9 @@ struct InstallerView: View {
                     Text("Действует до \(plan.expiresAt.formatted(date: .omitted, time: .shortened))")
                         .font(MSTheme.font(14)).foregroundStyle(MSTheme.muted)
                 }
+                if let port = plan.amneziaSNIPort {
+                    amneziaPlan(domain: plan.options.domain, port: port)
+                }
                 sectionCard {
                     sectionTitle("Доступ к административной панели")
                     secret("Пароль администратора", $model.adminPassword, "installer.adminPassword")
@@ -255,6 +258,10 @@ struct InstallerView: View {
                     if plan.requiresDocker { consent("Разрешаю установку Docker, Compose и Buildx", $model.dockerConfirmed, id: "installer.confirmDocker") }
                     consent("Принимаю условия Let's Encrypt", $model.acmeConfirmed, id: "installer.confirmACME")
                     Link("Условия Let's Encrypt", destination: URL(string: "https://letsencrypt.org/repository/")!)
+                    if plan.amneziaSNIPort != nil {
+                        consent("Разрешаю добавить службу SNI и правила nftables на VPS. При переключении возможен краткий перерыв в работе VPN.",
+                                $model.amneziaSNIConfirmed, id: "installer.confirmAmneziaSNI")
+                    }
                     consent("Я проверил план и разрешаю изменения на VPS", $model.planConfirmed, id: "installer.confirmPlan")
                 }
                 action("Установить MeetSpace", id: "installer.apply") { model.apply() }.disabled(!model.canApply)
@@ -322,6 +329,18 @@ struct InstallerView: View {
             }
         }
     }
+
+    private func amneziaPlan(domain: String, port: Int) -> some View {
+        sectionCard {
+            sectionTitle("Совместная работа с Amnezia")
+            note("На порту TCP 443 MeetSpace получит только подключения по IPv4 с именем \(domain) в SNI. Остальные подключения TCP 443 и весь трафик UDP 443 останутся у Amnezia.")
+                .accessibilityIdentifier("installer.amneziaNotice")
+            note("Установщик добавит на VPS отдельную службу и правила nftables. Порт TCP \(port) будет принимать только перенаправления с TCP 443.")
+            planDetail("Внутренний адрес MeetSpace", "127.0.0.1:19444")
+            note("Для VPN укажите другое имя SNI, отличное от \(domain). При подключении по TCP 443 оба сервиса будут видеть IP-адрес прокси вместо исходного IP-адреса клиента.")
+        }
+    }
+
     private var endpoint: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text("Адрес сервера: \(model.host)").font(.system(.body, design: .monospaced))
