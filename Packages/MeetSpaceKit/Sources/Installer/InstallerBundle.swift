@@ -2,17 +2,39 @@ import Foundation
 import Security
 
 struct InstallerBundle {
+    enum Revision: String {
+        case current = "316fdb69738220300c3b38a5fc0b0ba091906ebcca1555a04707d86523f9824d"
+        case legacy = "144333d90e2dff3de2ab16d9d69a4de2a5895a925edf9d2043ce35a60139143b"
+    }
+
+    let revision: Revision
     let files: [String:Data]
     let manifest: [String:Any]
+
+    /// Восстанавливает только проверенный комплект, с которым было создано задание.
+    init(for plan: InstallerPlan) throws {
+        guard let digest = try object(plan.json)["runnerSha256"] as? String,
+              let revision = Revision(rawValue: digest) else { throw InstallerFailure.response }
+        try self.init(revision: revision)
+        guard try parsePlan(plan.json) == plan else { throw InstallerFailure.response }
+    }
+
     /// Загружает ресурсы установщика, проверяет контрольные суммы и подпись манифеста.
-    init() throws {
-        let names = ["runner.py","release.json","release.sig","trust-root.pem","docker.asc"]
-        files = try Dictionary(uniqueKeysWithValues: names.map { ($0, try resource($0)) })
+    init(revision: Revision = .current) throws {
+        self.revision = revision
+        let directory = revision == .legacy ? "legacy-0.6.22" : nil
+        files = try [
+            "runner.py": resource("runner.py", subdirectory: directory),
+            "release.json": resource("release.json", subdirectory: directory),
+            "release.sig": resource("release.sig", subdirectory: directory),
+            "trust-root.pem": resource("trust-root.pem"),
+            "docker.asc": resource("docker.asc")
+        ]
         manifest = try object(files["release.json"]!)
-        // These anchors are tied to the reviewed Android 9681bdd bundle, not downloaded metadata.
+        // Android 87f5f52 and its signed 0.6.22 recovery bundle share the same trust root.
         guard sha(files["trust-root.pem"]!) == "9f16201125cd17dc9fb90a7579e78589c76ecbfdb1ee80df3428ee34d6b90dfc",
-              sha(files["runner.py"]!) == "144333d90e2dff3de2ab16d9d69a4de2a5895a925edf9d2043ce35a60139143b",
-              manifest["runnerSha256"] as? String == sha(files["runner.py"]!),
+              sha(files["runner.py"]!) == revision.rawValue,
+              manifest["runnerSha256"] as? String == revision.rawValue,
               manifest["dockerKeySha256"] as? String == sha(files["docker.asc"]!),
               manifest["installerVersion"] as? String == "1.0.0", manifest["profile"] as? String == "source-v1" else { throw InstallerFailure.response }
         let pem = String(decoding: files["trust-root.pem"]!, as: UTF8.self).split(separator: "\n").filter { !$0.hasPrefix("---") }.joined()
@@ -39,7 +61,7 @@ struct InstallerBundle {
     /// - Parameter data: Байты preflight.sh из бандла приложения.
     static func verifiedPreflightScript(_ data: Data) throws -> Data {
         // This digest is pinned to the same reviewed Android revision as the signed installer.
-        guard sha(data) == "8870d3554d34bd4fb3fb26c6ff2918ac99fdda5101721f168516e2d5c74ded13" else {
+        guard sha(data) == "afa7fb68a7bfe7ef33fa13c0ce48865ff79e938735d7579881837654bd8c9659" else {
             throw InstallerFailure.response
         }
         return data
@@ -67,6 +89,17 @@ struct InstallerBundle {
               commit.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil,
               let expiry = value["expiresAt"] as? Double, let docker = value["docker"] as? [String:Any], let installed = docker["installed"] as? Bool else { throw InstallerFailure.response }
         let options = try JSONDecoder().decode(InstallerOptions.self, from: canonical(optionsValue)).validated()
+        let nginxProxyPort: Int?
+        if let ingress = value["ingress"] {
+            guard revision == .current, options.allowSharedNginx == true,
+                  let settings = ingress as? [String: Any], Set(settings.keys) == ["mode", "loopbackPort"],
+                  settings["mode"] as? String == "nginx",
+                  let port = settings["loopbackPort"] as? Int, port == 19080,
+                  options.admin.httpsPort != port else { throw InstallerFailure.response }
+            nginxProxyPort = port
+        } else {
+            nginxProxyPort = nil
+        }
         var effective = manifest
         if let lock = value["sourceLock"] as? [String:Any] {
             guard value["recipeSha256"] as? String == sha(try canonical(manifest)),
@@ -95,6 +128,7 @@ struct InstallerBundle {
         } else if value["imageLock"] != nil { throw InstallerFailure.response }
         return InstallerPlan(json: data, hash: hash, commit: commit, version: version, architecture: architecture,
             resourceProfile: value["resourceProfile"] as? String ?? "standard", requiresDocker: !installed || docker["installCompose"] as? Bool == true || docker["installBuildx"] as? Bool == true,
-            expiresAt: Date(timeIntervalSince1970: expiry), options: options, existingJobID: value["existingJobId"] as? String, existingPlanHash: value["existingPlanHash"] as? String)
+            expiresAt: Date(timeIntervalSince1970: expiry), options: options, existingJobID: value["existingJobId"] as? String,
+            existingPlanHash: value["existingPlanHash"] as? String, nginxProxyPort: nginxProxyPort)
     }
 }

@@ -119,7 +119,7 @@ public struct AppDependencies: Sendable {
     @ObservationIgnored private var guestGeneration = UUID()
     @ObservationIgnored private var departingGuest: ConferenceSession?
 
-    public enum ConnectionError: Equatable { case invalidURL, offline, timeout, tls, redirect, incompatible, storage }
+    public enum ConnectionError: Equatable { case invalidURL, offline, dns, timeout, tls, redirect, incompatible, storage }
 
     /// Создаёт модель приложения и общую модель авторизации.
     /// - Parameter dependencies: Сервисы и хранилища приложения.
@@ -241,6 +241,7 @@ public struct AppDependencies: Sendable {
                 guard let self, self.probeGeneration == generation else { return }
                 switch error {
                 case APIError.offline: self.connectionError = .offline; self.probeState = .offline
+                case APIError.dns: self.connectionError = .dns; self.probeState = .failed
                 case APIError.timeout: self.connectionError = .timeout; self.probeState = .failed
                 case APIError.tls: self.connectionError = .tls; self.probeState = .failed
                 case APIError.redirect: self.connectionError = .redirect; self.probeState = .failed

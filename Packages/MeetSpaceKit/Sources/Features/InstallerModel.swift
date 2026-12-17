@@ -45,7 +45,8 @@ import MeetSpaceInstaller
         if ProcessInfo.processInfo.arguments.contains("-uitesting"), ProcessInfo.processInfo.arguments.contains("-installer-fixture"),
            let defaults = UserDefaults(suiteName: "meetspace.installer.ui-fixture") {
             defaults.removePersistentDomain(forName: "meetspace.installer.ui-fixture")
-            self.repository = InstallerRepository(transport: InstallerFixtureTransport(), defaults: defaults)
+            let sharedNginx = ProcessInfo.processInfo.arguments.contains("-installer-shared-nginx")
+            self.repository = InstallerRepository(transport: InstallerFixtureTransport(sharedNginx: sharedNginx), defaults: defaults)
             return
         }
         #endif
@@ -230,7 +231,7 @@ import MeetSpaceInstaller
     public func refreshMissingPlan() {
         guard let previous = ticket else { return }
         run { [self] in
-            let fresh = try await repository.plan(previous.endpoint, credentials: access(), key: previous.key, options: previous.plan.options)
+            let fresh = try await repository.recoverPlan(previous, credentials: access())
             try Task.checkCancellation()
             if let existing = fresh.existingJobID {
                 let recovered = InstallerTicket(endpoint: previous.endpoint, key: previous.key, plan: fresh, jobID: existing)

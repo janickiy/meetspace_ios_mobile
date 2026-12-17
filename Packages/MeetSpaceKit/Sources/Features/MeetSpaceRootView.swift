@@ -393,7 +393,8 @@ private struct ConnectView: View {
                 HStack { ProgressView(); Text(tr("Проверяем сервер…")) }.accessibilityIdentifier("serverLoading")
             }
             if let error = model.connectionError {
-                Label(tr(error.message), systemImage: error == .offline ? "wifi.slash" : "exclamationmark.circle")
+                let networkError = error == .offline || error == .dns
+                Label(tr(error.message), systemImage: networkError ? "wifi.slash" : "exclamationmark.circle")
                     .foregroundStyle(MSTheme.danger).font(MSTheme.font(12)).accessibilityIdentifier("serverError")
             }
             if model.probeState == .content {
@@ -426,6 +427,7 @@ extension AppModel.ConnectionError {
         switch self {
         case .invalidURL: "Укажите HTTPS-адрес без логина, пути, параметров и фрагмента."
         case .offline: "Сервер недоступен. Проверьте сеть и адрес."
+        case .dns: "Не удалось разрешить имя сервера. Проверьте адрес и настройки DNS или VPN."
         case .timeout: "Сервер не ответил вовремя. Повторите проверку."
         case .tls: "Не удалось проверить защищённое соединение. Проверьте сертификат сервера."
         case .redirect: "Сервер перенаправляет запрос. Введите конечный HTTPS-адрес."

@@ -21,7 +21,7 @@ struct InstallerDiagnostics {
     ///   - publicIPv4: Известный публичный IPv4 VPS, полученный независимо от DNS домена MeetSpace.
     ///   - domain: Домен будущего сервера MeetSpace.
     init(facts: [String: String], publicIPv4: String, domain: String) {
-        let report = PreflightFacts(values: facts)
+        let report = PreflightFacts(values: facts, domain: domain)
         rows = [
             report.system,
             report.architecture,
@@ -33,12 +33,10 @@ struct InstallerDiagnostics {
             report.dockerAccess,
             report.compose,
             report.existingInstallation
-        ] + [80, 443, 3478, 5349, 50010].map { report.port("TCP", number: $0) }
-          + [3478, 50010].map { report.port("UDP", number: $0) }
-          + [
+        ] + report.ports + [
             report.relayPorts,
-            report.dns(publicIPv4: publicIPv4, domain: domain),
-            report.row("tls", "TLS", "Сертификат будет настроен при установке HTTPS.", .warning),
+            report.dns(publicIPv4: publicIPv4),
+            report.row("tls", "TLS домена с iOS", "HTTPS/TLS пока не подтверждён. Для нового сервера это ожидаемый пункт будущего плана.", .warning),
             report.firewall
         ]
     }
@@ -48,6 +46,7 @@ private struct PreflightFacts {
     typealias Row = InstallerDiagnosticRow
 
     let values: [String: String]
+    let domain: String
     private let kiBPerGiB = 1_048_576
 
     /// Возвращает полученное значение, если проверка смогла его определить.
@@ -74,197 +73,182 @@ private struct PreflightFacts {
         guard let distro = self[id] else { return row(id, title) }
         let name = distro == "ubuntu" ? "Ubuntu" : distro
         guard let version = self["distro_version"] else { return row(id, title, name, .unknown) }
-        let supported = distro == "ubuntu" && ["22.04", "24.04"].contains(version)
-        let explanation = supported ? "LTS" : "требуется Ubuntu 22.04 или 24.04 LTS"
-        return row(id, title, "\(name) \(version) · \(explanation)", supported ? .pass : .blocked)
+        guard let kernel = self["kernel"] else { return row(id, title, "\(name) \(version)", .unknown) }
+        if kernel == "Linux", distro == "ubuntu", ["22.04", "24.04"].contains(version) {
+            return row(id, title, "Ubuntu \(version) LTS, Linux. Поддерживается установщиком; окончательная готовность определяется при получении плана.")
+        }
+        let requirement = "Автоматическая установка поддерживает Ubuntu 22.04 и 24.04 LTS."
+        if kernel == "Linux", distro == "debian", let major = version.split(separator: ".").first, major == "12" || major == "13" {
+            return row(id, title, "\(distro) \(version), Linux. Подходит только для предварительной SSH-проверки. \(requirement)", .blocked)
+        }
+        return row(id, title, "Платформа \(distro) \(version) (\(kernel)) вне предварительной матрицы Ubuntu 22.04/24.04 и Debian 12/13. \(requirement)", .blocked)
     }
 
     var architecture: Row {
         let id = "arch"
         let title = "Архитектура"
-        switch self[id] {
-        case "x86_64": return row(id, title, "amd64")
-        case "aarch64": return row(id, title, "arm64")
-        case let value?: return row(id, title, "\(value) · требуется amd64 или arm64", .blocked)
-        case nil: return row(id, title)
-        }
+        guard let arch = self[id] else { return row(id, title) }
+        let supported = ["x86_64", "amd64", "aarch64", "arm64"].contains(arch)
+        return row(id, title, "\(arch). Установщик поддерживает amd64 и arm64; окончательная совместимость проверяется в плане.", supported ? .pass : .blocked)
     }
 
     var cpu: Row {
-        let id = "cpu"
-        let title = "Процессор"
-        guard let count = self[id].flatMap(Int.init), count > 0 else { return row(id, title) }
-        return resource(id, title, value: count, detail: "\(count) CPU", compact: 2, standard: 4, minimum: "2 CPU")
+        guard let count = self["cpu"].flatMap(Int.init), count > 0 else {
+            return row("cpu", "CPU", "Не удалось определить число CPU.", .unknown)
+        }
+        return row("cpu", "CPU", "\(count) логических CPU. Минимум установщика: 2. Для параллельных встреч и записи рекомендуется от 4 CPU; это не гарантия вместимости медианагрузки.", count < 2 ? .blocked : .pass)
     }
 
     var memory: Row {
-        let id = "ram_kib"
-        let title = "Оперативная память"
-        guard let kiB = self[id].flatMap(Int.init), kiB > 0 else { return row(id, title) }
-        return resource(id, title, value: kiB, detail: gibibytes(kiB), compact: 3 * kiBPerGiB,
-                        standard: 7 * kiBPerGiB, minimum: "3 ГиБ")
-    }
-
-    /// Сопоставляет измеренные CPU или память с обоими профилями установки.
-    /// - Parameters:
-    ///   - id: Идентификатор проверки.
-    ///   - title: Название ресурса.
-    ///   - value: Измеренное количество.
-    ///   - detail: Значение для отображения с единицей измерения.
-    ///   - compact: Минимум для компактного профиля.
-    ///   - standard: Минимум для стандартного профиля.
-    ///   - minimum: Нижняя граница в единицах отображения.
-    private func resource(_ id: String, _ title: String, value: Int, detail: String, compact: Int, standard: Int,
-                          minimum: String) -> Row {
-        if value < compact { return row(id, title, "\(detail) · требуется минимум \(minimum)", .blocked) }
-        if value < standard { return row(id, title, "\(detail) · подходит для компактного профиля", .pass) }
-        return row(id, title, detail)
+        resource("ram_kib", "Оперативная память", minimumGiB: 3, low: .blocked,
+                 guidance: "Минимум установщика: VPS с 4 ГБ RAM (от 3 ГиБ доступно системе). Для параллельных встреч и записи рекомендуется 8 ГБ RAM; нагрузка зависит от участников и качества видео.")
     }
 
     var disk: Row {
-        let id = "disk_kib"
-        let title = "Свободный диск"
-        guard let kiB = self[id].flatMap(Int.init), kiB >= 0 else { return row(id, title) }
-        let detail = "\(gibibytes(kiB)) на разделе /"
         // Предварительная проверка замеряет /, а план проверяет диск по пути /opt/meetspace.
-        if kiB < 18 * kiBPerGiB {
-            return row(id, title, "\(detail) · для новой установки требуется от 18 ГиБ", .warning)
-        }
-        if kiB < 30 * kiBPerGiB { return row(id, title, "\(detail) · компактный профиль", .pass) }
-        return row(id, title, detail)
+        resource("disk_kib", "Свободное место в /", minimumGiB: 18, low: .warning,
+                 guidance: "Минимум для новой установки: 18 ГиБ свободно (около 20 ГБ). Рекомендуется 30 ГиБ и дополнительное место для записей.")
     }
 
-    /// Преобразует объём из КиБ в ГиБ и форматирует его для текущей локали.
-    /// - Parameter kiB: Объём в КиБ по данным VPS.
-    private func gibibytes(_ kiB: Int) -> String {
-        "\((Double(kiB) / Double(kiBPerGiB)).formatted(.number.precision(.fractionLength(0...1)))) ГиБ"
+    private func resource(_ id: String, _ title: String, minimumGiB: Int, low: Row.Status, guidance: String) -> Row {
+        guard let kiB = self[id].flatMap(Int.init), kiB >= 0, kiB > 0 || id == "disk_kib" else {
+            return row(id, title, "Ресурс не удалось определить.", .unknown)
+        }
+        let size = (Double(kiB) / Double(kiBPerGiB)).formatted(.number.precision(.fractionLength(0...1)))
+        return row(id, title, "\(size) ГиБ. \(guidance) Окончательная готовность определяется при получении плана.",
+                   kiB < minimumGiB * kiBPerGiB ? low : .pass)
     }
 
     var permissions: Row {
         let id = "sudo"
         let title = "Права пользователя"
+        let prefix = self["uid"].map { "UID \($0): " } ?? ""
         switch self[id] {
-        case "root": return row(id, title, "Проверка выполнялась с полными правами root.", .warning)
-        case "noninteractive": return row(id, title, "Доступен sudo без запроса пароля.")
-        case "unavailable": return row(id, title, "Требуется root или sudo без запроса пароля.", .blocked)
+        case "root": return row(id, title, prefix + "root-доступ. Будущий план должен явно перечислить привилегированные действия.", .warning)
+        case "noninteractive": return row(id, title, prefix + "sudo -n true разрешён. Это не подтверждает разрешение всех команд установки; пароль в sudo не передаётся.")
+        case "unavailable": return row(id, title, prefix + "noninteractive sudo не подтверждён. Настройка прав требует отдельного плана.", .blocked)
         default: return row(id, title)
         }
     }
 
     var docker: Row {
-        let id = "docker"
-        let title = "Docker"
-        guard let version = self[id] else { return row(id, title) }
-        if version == "missing" {
-            return row(id, title, "Docker отсутствует. Установщик запросит разрешение.", .warning)
+        guard let version = self["docker"], let major = majorVersion(version) else {
+            return row("docker", "Docker", "Docker не обнаружен или версию не удалось проверить. Установка не выполнялась.", .warning)
         }
-        return versionRow(id, title, version, minimumMajor: 24)
+        return row("docker", "Docker", "Docker \(version) обнаружен. Совместимая версия будет определена будущим планом.", major < 24 ? .warning : .pass)
     }
 
     var dockerAccess: Row {
         let id = "docker_access"
         let title = "Доступ к Docker daemon"
-        switch self[id] {
-        case "yes": return row(id, title, "Docker доступен. Доступ даёт полные права на хост.", .warning)
-        case "no": return row(id, title, "Docker daemon не ответил. Проверьте его состояние.", .warning)
-        default:
-            return self["docker"] == "missing"
-                ? row(id, title, "Проверка станет доступна после установки Docker.", .unknown)
-                : row(id, title)
+        if self[id] == "yes" {
+            return row(id, title, "Daemon доступен. Этот доступ обычно равносилен root; будущий план должен учитывать эту границу прав.", .warning)
         }
+        return row(id, title, "Доступ не подтверждён; отсутствие ответа не означает отсутствие контейнеров.", .unknown)
     }
 
     var compose: Row {
         let id = "compose"
-        let title = "Docker Compose"
-        guard let version = self[id] else { return row(id, title) }
-        if version == "missing" { return row(id, title, "Требуется установка Compose.", .warning) }
-        return versionRow(id, title, version, minimumMajor: 2)
+        let title = "Docker Compose v2"
+        guard let version = self[id], let major = majorVersion(version) else {
+            return row(id, title, "Docker Compose v2 отсутствует или недоступен для проверки. Установка компонентов не выполнялась.", .warning)
+        }
+        return row(id, title, "Обнаружена версия \(version); для production нужен совместимый Compose v2.", major < 2 ? .warning : .pass)
     }
 
-    /// Сопоставляет версию утилиты с минимальной основной версией установщика.
-    /// - Parameters:
-    ///   - id: Идентификатор проверки.
-    ///   - title: Название утилиты.
-    ///   - version: Версия, возвращённая VPS.
-    ///   - minimumMajor: Минимальный номер основной версии.
-    private func versionRow(_ id: String, _ title: String, _ version: String, minimumMajor: Int) -> Row {
+    private func majorVersion(_ version: String) -> Int? {
         let numeric = version.first == "v" ? version.dropFirst() : version[...]
-        guard let first = numeric.split(separator: ".").first, let major = Int(first) else {
-            return row(id, title, "Версия \(version) требует проверки.", .unknown)
-        }
-        if major < minimumMajor { return row(id, title, "\(version) · требуется версия \(minimumMajor) или новее", .warning) }
-        return row(id, title, version)
+        guard let first = numeric.split(separator: ".").first else { return nil }
+        return Int(first)
+    }
+
+    private var hasExistingInstallation: Bool {
+        self["existing_paths"] == "yes" || self["existing_containers"] == "yes"
     }
 
     var existingInstallation: Row {
         let id = "existing_paths"
         let title = "Существующая установка"
-        if self[id] == "yes" || self["existing_containers"] == "yes" {
-            return row(id, title, "Найдены признаки установки MeetSpace. План уточнит возможность продолжения.", .warning)
+        if hasExistingInstallation {
+            return row(id, title, "Есть каталоги или контейнеры с именами MeetSpace/Meetrix/meeting. Нужны отдельный план обновления и backup; файлы и контейнеры не менялись.", .warning)
         }
         if self[id] == "no" {
-            return row(id, title, "В проверенных путях признаки установки не найдены. План проверит другие ресурсы.", .unknown)
+            return row(id, title, "Существующая установка MeetSpace не обнаружена. Некоторые каталоги и ресурсы Docker остались непроверенными", .unknown)
         }
         return row(id, title)
     }
 
-    /// Показывает результат проверки прослушиваемых портов на самом VPS.
-    /// - Parameters:
-    ///   - transport: Протокол TCP или UDP.
-    ///   - number: Номер проверяемого порта.
-    func port(_ transport: String, number: Int) -> Row {
+    var ports: [Row] {
+        var result = [80, 443, 3478, 5349, 50010].map { port("TCP", number: $0) }
+        result += [3478, 50010].map { port("UDP", number: $0) }
+        if self["nginx_shared"] == "yes" {
+            result.append(port("TCP", number: 19080))
+        }
+        return result
+    }
+
+    private func port(_ transport: String, number: Int) -> Row {
         let id = "\(transport.lowercased())_\(number)"
-        let title = "\(transport) \(number)"
-        guard self["ports_known"] == "yes" else { return row(id, title) }
+        let internalPort = id == "tcp_19080"
+        let title = internalPort ? "Внутренний порт \(number)/\(transport)" : "Порт \(number)/\(transport)"
+        guard self["ports_known"] == "yes" else {
+            return row(id, title, "ss недоступен: состояние порта неизвестно.", .unknown)
+        }
         switch self[id] {
-        case "free": return row(id, title, "Порт свободен на VPS.")
-        case "busy": return row(id, title, "Порт занят на VPS.", occupiedPortStatus)
+        case "free":
+            return row(id, title, internalPort ? "Внутренний порт MeetSpace свободен." : "Порт не занят. Внешняя доступность через firewall/NAT не подтверждена.")
+        case "busy":
+            if self["nginx_shared"] == "yes", id == "tcp_80" || id == "tcp_443" {
+                return row(id, title, "Порт используется действующим Nginx. При подготовке плана установщик проверит конфигурацию для \(domain).", .warning)
+            }
+            // При восстановлении существующей установки её порты уже могут прослушиваться.
+            let advisory = id == "tcp_80" || (hasExistingInstallation && !internalPort)
+            return row(id, title, "Порт используется другой службой. Для продолжения установки необходимо настроить совместную работу сервисов. Изменения не вносились.",
+                       advisory ? .warning : .blocked)
         default: return row(id, title)
         }
     }
 
-    // У существующей установки могут быть свои слушающие порты.
-    private var occupiedPortStatus: Row.Status {
-        self["existing_paths"] == "no" && self["existing_containers"] != "yes" ? .blocked : .warning
-    }
-
     var relayPorts: Row {
         let id = "udp_relay_busy"
-        let title = "UDP 49160–49259"
+        let title = "TURN relay 49160–49259/UDP"
         guard self["ports_known"] == "yes", let count = self[id].flatMap(Int.init), count >= 0 else {
-            return row(id, title)
+            return row(id, title, "Состояние relay-диапазона неизвестно.", .unknown)
         }
-        if count == 0 { return row(id, title, "Диапазон свободен на VPS.") }
-        return row(id, title, "Записей о занятых портах на VPS: \(count).", occupiedPortStatus)
+        let status: Row.Status = count == 0 ? .pass : (hasExistingInstallation ? .warning : .blocked)
+        return row(id, title, "В диапазоне найдено \(count) локальных listeners. Это диапазон текущего production Compose; внешний UDP не проверен.", status)
     }
 
-    /// Сравнивает адреса домена, полученные на VPS, с известным адресом сервера.
-    /// - Parameters:
-    ///   - publicIPv4: Публичный IPv4 VPS, полученный независимо от DNS домена MeetSpace.
-    ///   - domain: Домен будущего сервера MeetSpace.
-    func dns(publicIPv4: String, domain: String) -> Row {
+    /// Проверка плана для выделенного VPS требует ровно один адрес, без дополнительных A/AAAA.
+    func dns(publicIPv4: String) -> Row {
         let id = "dns"
-        let title = "DNS"
-        guard let resolved = self["dns_domain"] else { return row(id, title) }
-        let addresses = Set(resolved.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
-        guard !addresses.isEmpty else { return row(id, title) }
-        let detail = "\(domain) → \(addresses.sorted().joined(separator: ", "))"
-        let expected = publicIPv4.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard IPv4Address(expected) != nil else {
-            return row(id, title, "\(detail). Сверьте адрес с публичным IPv4 VPS.", .unknown)
+        let title = "DNS домена"
+        let addresses = Set((self["dns_domain"] ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
+        guard !addresses.isEmpty else {
+            return row(id, title, "Домен пока не разрешается или lookup недоступен. Настройте DNS перед будущим HTTPS запуском.", .warning)
         }
-        if addresses == [expected] { return row(id, title, "\(detail). Адрес совпадает с IPv4 VPS.") }
-        return row(id, title, "\(detail). Для установки нужен адрес \(expected).", .blocked)
+        let detail = "\(domain) → \(addresses.sorted().joined(separator: ", ")). "
+        let expected = publicIPv4.trimmingCharacters(in: .whitespacesAndNewlines)
+        let unmatched = "DNS отвечает, но совпадение с IP SSH host не подтверждено. Возможны proxy/NAT; проверьте целевые A/AAAA."
+        guard IPv4Address(expected) != nil else {
+            return row(id, title, detail + unmatched, .unknown)
+        }
+        if addresses == [expected] {
+            return row(id, title, detail + "Есть IP, совпадающий с SSH host. Проверьте все A/AAAA, proxy и NAT; это не проверка ACME challenge.")
+        }
+        if addresses.contains(expected) {
+            return row(id, title, detail + "Проверьте DNS: домен должен указывать только на публичный IPv4 этого VPS, без CDN и AAAA-записи.", .blocked)
+        }
+        return row(id, title, detail + unmatched, .blocked)
     }
 
     var firewall: Row {
         let detail: String
         switch self["firewall"] {
-        case "ufw_active": detail = "UFW активен. Проверьте доступность портов и правила провайдера."
-        case "nft_readable": detail = "Правила nftables доступны. Внешняя доступность портов неизвестна."
-        default: detail = "Внешняя доступность портов неизвестна. Проверьте правила в панели VPS."
+        case "ufw_active": detail = "UFW активен. Правила не изменялись; cloud firewall/NAT и внешний TCP/UDP требуют отдельной проверки."
+        case "nft_readable": detail = "nftables доступен для чтения. Правила не изменялись; их корректность и cloud firewall/NAT не подтверждены."
+        default: detail = "Полная проверка firewall без изменения прав не выполнена. Проверьте host/cloud firewall, NAT и внешний TCP/UDP отдельно."
         }
-        return row("firewall", "Firewall", detail, .unknown)
+        return row("firewall", "Firewall и внешняя сеть", detail, .unknown)
     }
 }

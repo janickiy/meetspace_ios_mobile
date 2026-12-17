@@ -16,7 +16,7 @@ public struct ServerVersion: Codable, Equatable, Sendable {
 }
 
 public enum APIError: Error, Equatable, Sendable {
-    case offline, timeout, tls, invalidResponse, redirect, httpStatus(Int), responseTooLarge
+    case offline, dns, timeout, tls, invalidResponse, redirect, httpStatus(Int), responseTooLarge
 }
 
 public protocol ServerProbing: Sendable {
@@ -106,15 +106,22 @@ public final class URLSessionTransport: HTTPTransport, Sendable {
             }
             return HTTPResponse(status: http.statusCode, contentType: http.value(forHTTPHeaderField: "Content-Type"), data: data)
         } catch let error as URLError {
-            switch error.code {
-            case .cancelled: throw CancellationError()
-            case .notConnectedToInternet, .networkConnectionLost, .cannotFindHost, .cannotConnectToHost: throw APIError.offline
-            case .timedOut: throw APIError.timeout
-            case .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
-                 .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .clientCertificateRejected,
-                 .clientCertificateRequired: throw APIError.tls
-            default: throw APIError.invalidResponse
-            }
+            throw Self.probeError(for: error.code)
+        }
+    }
+
+    /// Преобразует ошибку URLSession в причину сбоя проверки адреса.
+    /// - Parameter code: Код системной сетевой ошибки.
+    static func probeError(for code: URLError.Code) -> any Error {
+        switch code {
+        case .cancelled: CancellationError()
+        case .cannotFindHost, .dnsLookupFailed: APIError.dns
+        case .notConnectedToInternet, .networkConnectionLost, .cannotConnectToHost: APIError.offline
+        case .timedOut: APIError.timeout
+        case .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+             .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .clientCertificateRejected,
+             .clientCertificateRequired: APIError.tls
+        default: APIError.invalidResponse
         }
     }
 }

@@ -129,13 +129,16 @@ private struct Timeout: Error {}
     #expect(await store.value.server?.displayName == "meet.example")
 }
 
-@Test @MainActor func offlineIsDistinctAndRetryCanSucceed() async throws {
+@Test(arguments: [APIError.offline, .dns])
+@MainActor func connectionFailuresAreDistinctAndRetryCanSucceed(_ error: APIError) async throws {
     let (model, probe, _) = fixture()
     model.checkServer("https://meet.example")
     try await until { await probe.pending("meet.example") }
-    await probe.finish("meet.example", result: .failure(APIError.offline))
-    try await until { await model.probeState == .offline }
-    #expect(model.connectionError == .offline)
+    await probe.finish("meet.example", result: .failure(error))
+    let isDNS = error == .dns
+    try await until { await model.probeState == (isDNS ? .failed : .offline) }
+    #expect(model.connectionError == (isDNS ? .dns : .offline))
+    #expect(model.checkedServer == nil)
     model.checkServer("https://meet.example")
     try await until { await probe.pending("meet.example") }
     await probe.finish("meet.example", result: .success(version))

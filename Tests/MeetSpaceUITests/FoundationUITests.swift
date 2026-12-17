@@ -33,7 +33,7 @@ import UIKit
 
     /// Проходит этапы установщика бета-версии и проверяет валидацию полей до перехода к установке.
     func testBetaInstallerNavigationAndValidation() {
-        let app = launch(["-installer-fixture"])
+        let app = launch(["-installer-fixture", "-installer-shared-nginx"])
         capture(app, name: "beta-welcome")
         let deploy = app.buttons["deployServer"]
         reveal(deploy, in: app); deploy.tap()
@@ -156,8 +156,14 @@ import UIKit
         XCTAssertTrue(systemResult.label.contains("Ubuntu 24.04"))
         XCTAssertTrue(systemResult.label.contains("PASS"))
         capture(app, name: "beta-installer-diagnostics-statuses")
+        let https = app.descendants(matching: .any)["installer.diagnostic.tcp_443"].firstMatch
+        show(https)
+        XCTAssertTrue(https.label.contains("действующим Nginx"))
+        XCTAssertTrue(https.label.contains("meet.example.org"))
+        XCTAssertTrue(https.label.contains("WARN"))
+        capture(app, name: "beta-installer-nginx-ports")
         if UIDevice.current.userInterfaceIdiom == .pad {
-            checkOrientations(app, screen: "installer-diagnostics") { _ in show(systemResult) }
+            checkOrientations(app, screen: "installer-diagnostics") { _ in show(https) }
             // Сохраняем исходную ориентацию для последующих шагов с клавиатурой.
             XCUIDevice.shared.orientation = .portrait
         }
@@ -165,6 +171,11 @@ import UIKit
         XCTAssertTrue(app.textFields["installer.installDomain"].waitForExistence(timeout: 10))
         capture(app, name: "beta-installer-options")
         tap("installer.getPlan")
+        let nginxNotice = app.staticTexts["installer.nginxNotice"]
+        show(nginxNotice)
+        XCTAssertTrue(nginxNotice.label.contains("отдельный сайт meet.example.org"))
+        XCTAssertTrue(app.staticTexts["127.0.0.1:19080"].exists)
+        capture(app, name: "beta-installer-nginx-plan")
         fill("installer.adminPassword", "12345678", secure: true)
         fill("installer.adminRepeat", "12345678", secure: true)
         if app.switches["installer.confirmDocker"].exists { toggle("installer.confirmDocker") }

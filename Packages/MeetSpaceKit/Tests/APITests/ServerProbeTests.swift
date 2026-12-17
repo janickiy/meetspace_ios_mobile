@@ -26,6 +26,12 @@ private actor TransportStub: HTTPTransport {
     #expect(await transport.requestedURLs.map(\.absoluteString) == ["https://meet.example:8443/version"])
 }
 
+@Test(arguments: [URLError.Code.cannotFindHost, .dnsLookupFailed])
+func distinguishesDNSFailureFromUnavailableServer(_ code: URLError.Code) {
+    #expect(URLSessionTransport.probeError(for: code) as? APIError == .dns)
+    #expect(URLSessionTransport.probeError(for: .cannotConnectToHost) as? APIError == .offline)
+}
+
 @Test(arguments: [301, 302, 307, 308]) func redirectsAreNotAccepted(_ status: Int) async throws {
     let probe = ServerProbe(transport: TransportStub(status: status))
     await #expect(throws: APIError.redirect) { try await probe.check(ServerOrigin("https://meet.example")) }

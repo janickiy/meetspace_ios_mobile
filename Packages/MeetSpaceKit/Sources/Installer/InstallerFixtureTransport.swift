@@ -5,8 +5,9 @@ import Foundation
 public actor InstallerFixtureTransport: InstallerTransport {
     private var job: String?
     private var plan: [String:Any] = [:]
+    private let sharedNginx: Bool
     /// Создаёт транспорт с локальной имитацией установки для тестов.
-    public init() {}
+    public init(sharedNginx: Bool = false) { self.sharedNginx = sharedNginx }
     /// Возвращает фиксированный ключ тестового SSH-хоста.
     /// - Parameter endpoint: Адрес, порт и имя пользователя SSH-сервера.
     public func inspect(_ endpoint: InstallerEndpoint) async throws -> InstallerHostKey {
@@ -24,7 +25,11 @@ public actor InstallerFixtureTransport: InstallerTransport {
         if text.contains("MSPF1") || text.contains("subprocess.run") {
             let fields = ["protocol":"1","complete":"1","kernel":"Linux","distro":"ubuntu","distro_version":"24.04","arch":"x86_64","cpu":"4","ram_kib":"8388608","disk_kib":"52428800","sudo":"root","docker":"missing","docker_access":"unknown","compose":"missing","existing_paths":"no","ports_known":"yes","udp_relay_busy":"0","dns_domain":"203.0.113.10","firewall":"unknown"]
             var result = fields.map { "MSPF1\t\($0.key)\t\($0.value)" }
-            result += [80,443,3478,5349,50010].map { "MSPF1\ttcp_\($0)\tfree" }
+            result.append("MSPF1\tnginx_shared\t\(sharedNginx ? "yes" : "no")")
+            result += [80,443,3478,5349,50010,19080].map { port in
+                let busy = sharedNginx && (port == 80 || port == 443)
+                return "MSPF1\ttcp_\(port)\t\(busy ? "busy" : "free")"
+            }
             result += [3478,50010].map { "MSPF1\tudp_\($0)\tfree" }
             return Data((result.joined(separator: "\n") + "\n").utf8)
         }
@@ -36,6 +41,12 @@ public actor InstallerFixtureTransport: InstallerTransport {
         if action == "plan" {
             let manifest = try InstallerBundle().manifest
             plan = ["options":request["options"]!,"runnerSha256":manifest["runnerSha256"]!,"releaseSha256":try sha(canonical(manifest)),"commit":manifest["commit"]!,"releaseVersion":manifest["version"]!,"platform":["arch":"amd64"],"docker":["installed":false],"expiresAt":Int(Date().addingTimeInterval(900).timeIntervalSince1970),"resourceProfile":"standard"]
+            if sharedNginx {
+                guard let options = request["options"] as? [String: Any], options["allowSharedNginx"] as? Bool == true else {
+                    return try canonical(["protocol":"MSI1","ok":false,"errorCode":"PORT_OCCUPIED"])
+                }
+                plan["ingress"] = ["mode": "nginx", "loopbackPort": 19080]
+            }
             plan["hash"] = try sha(canonical(plan)); result = plan
         } else {
             if action == "apply" { job = request["jobId"] as? String; plan = request["plan"] as? [String:Any] ?? [:] }

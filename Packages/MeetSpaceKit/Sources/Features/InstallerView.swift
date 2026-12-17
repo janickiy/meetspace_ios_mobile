@@ -230,6 +230,12 @@ struct InstallerView: View {
                     sectionTitle("План установки")
                     planDetail("Домен", plan.options.domain)
                     planDetail("Способ установки", plan.options.imageMode == "images" ? "Готовые образы" : "Сборка на сервере")
+                    if let port = plan.nginxProxyPort {
+                        planDetail("Веб-сервер", "Действующий Nginx")
+                        planDetail("Внутренний адрес MeetSpace", "127.0.0.1:\(port)")
+                        note("Установщик добавит отдельный сайт \(plan.options.domain) и применит конфигурацию Nginx без остановки службы.")
+                            .accessibilityIdentifier("installer.nginxNotice")
+                    }
                     planDetail("Конфигурация", "\(plan.architecture) · \(plan.resourceProfile)")
                     planDetail("Версия", plan.version)
                     planDetail("Commit", plan.commit)
@@ -278,8 +284,8 @@ struct InstallerView: View {
                 }
             }
             if let status = model.status {
-                Text("Состояние: \(status.state)")
-                if let code = status.errorCode { Text(code).foregroundStyle(MSTheme.danger) }
+                Text(status.message(stale: model.stale))
+                if let code = status.errorCode { Text(installerErrorMessage(code)).foregroundStyle(MSTheme.danger) }
                 sectionCard {
                     DisclosureGroup("Журнал установки") { ForEach(status.events, id: \.self) { Text($0).font(.system(.caption, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading) } }
                 }
@@ -505,7 +511,7 @@ struct InstallerView: View {
             )
             if report.hasBlockers {
                 InstallerDiagnosticNotice(
-                    text: "Обнаружены препятствия. Устраните их и повторите проверку перед установкой.",
+                    text: "При проверке сервера обнаружены проблемы. Устраните их и повторите проверку.",
                     danger: true
                 )
             } else {
