@@ -32,6 +32,8 @@ import urllib.request
 import uuid
 
 VERSION = "1.0.0"
+# Recipe refresh for the backend's Go 1.26.12 and Nginx 1.30.8 images.
+# The client selects a signed recovery recipe by the runner's SHA-256.
 ROOT = pathlib.Path("/opt/meetspace")
 PROJECT = "meetspace"
 MAX_JSON = 256 * 1024

@@ -155,6 +155,13 @@ private func encodedPlan(_ bundle: InstallerBundle, allowShared: Bool? = nil,
     let valid = try current.parsePlan(encodedPlan(current, allowAmneziaSNI: true, ingress: ingress, actions: actions))
     #expect(valid.requiresNftables)
     #expect(try InstallerBundle(for: valid).revision == .current)
+    let previous = try InstallerBundle(revision: .nftLegacy)
+    let previousData = try encodedPlan(previous, allowAmneziaSNI: true, ingress: ingress, actions: actions)
+    let previousPlan = try previous.parsePlan(previousData)
+    let savedPlan = try JSONDecoder().decode(InstallerPlan.self, from: JSONEncoder().encode(previousPlan))
+    #expect(savedPlan.requiresNftables)
+    #expect(try InstallerBundle(for: savedPlan).revision == .nftLegacy)
+    #expect(throws: InstallerFailure.response) { try current.parsePlan(previousData) }
     let outdated = try encodedPlan(original, allowAmneziaSNI: true, ingress: ingress, actions: actions)
     #expect(throws: InstallerFailure.response) { try original.parsePlan(outdated) }
     for malformed in [[], actions + ["install-nftables"]] {
