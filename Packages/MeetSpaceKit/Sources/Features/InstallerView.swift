@@ -178,7 +178,7 @@ struct InstallerView: View {
                     InstallerSSHPasswordField(password: $model.password)
                 }
             }
-            action(model.ticket == nil ? "Проверить сервер" : "Восстановить наблюдение", id: "installer.authenticate") { model.authenticate() }
+            action(model.ticket == nil ? "Проверить сервер" : "Продолжить установку", id: "installer.authenticate") { model.authenticate() }
             note("Нужны Python 3 и root либо sudo без запроса пароля. Проверка не устанавливает программы.")
             if model.ticket != nil { Button("Проверить задание и получить план") { model.refreshMissingPlan() }.buttonStyle(InstallerButtonStyle(primary: false)) }
         case .preflight:
