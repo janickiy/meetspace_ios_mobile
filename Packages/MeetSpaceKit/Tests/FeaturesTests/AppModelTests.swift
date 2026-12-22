@@ -65,12 +65,11 @@ private struct Timeout: Error {}
     wizard.step = .plan
     wizard.planConfirmed = true
     wizard.dockerConfirmed = true
-    wizard.acmeConfirmed = true
     wizard.adminPassword = "sample"
     wizard.adminRepeat = "sample"
     wizard.smtpPassword = "sample"
     #expect(wizard.goBack() && wizard.step == .options)
-    #expect(!wizard.planConfirmed && !wizard.dockerConfirmed && !wizard.acmeConfirmed)
+    #expect(!wizard.planConfirmed && !wizard.dockerConfirmed)
     #expect(wizard.adminPassword.isEmpty && wizard.adminRepeat.isEmpty && wizard.smtpPassword.isEmpty)
 
     #expect(wizard.goBack() && wizard.step == .preflight)

@@ -33,12 +33,10 @@ private func exerciseInstaller(amneziaSNI: Bool, missingNft: Bool) async throws 
         try #require(wizard.step == step && !wizard.busy && wizard.error == nil, "Ошибка установщика: \(wizard.error ?? "—")")
     }
 
-    func confirmStandardPlan() {
+    func fillPlanCredentials() {
         wizard.adminPassword = "fixture-admin-password"
         wizard.adminRepeat = wizard.adminPassword
         wizard.dockerConfirmed = true
-        wizard.acmeConfirmed = true
-        wizard.planConfirmed = true
     }
 
     wizard.host = "203.0.113.10"
@@ -64,30 +62,33 @@ private func exerciseInstaller(amneziaSNI: Bool, missingNft: Bool) async throws 
     try await wait(for: .plan)
     #expect(wizard.plan?.requiresNftables == missingNft)
     if missingNft { #expect(wizard.plan?.options.admin.username == "team-admin") }
-    confirmStandardPlan()
-    #expect(!wizard.amneziaSNIConfirmed)
     if amneziaSNI {
         try #require(wizard.plan?.amneziaSNIPort == 19443)
-        #expect(!wizard.canApply)
-        wizard.apply()
-        #expect(!wizard.busy && wizard.ticket == nil && wizard.step == .plan)
-        #expect(try await repository.pending() == nil)
+    }
 
-        wizard.amneziaSNIConfirmed = true
-        #expect(wizard.canApply)
+    fillPlanCredentials()
+    #expect(!wizard.planConfirmed)
+    #expect(!wizard.canApply)
+    wizard.apply()
+    #expect(!wizard.busy && wizard.ticket == nil && wizard.step == .plan)
+    #expect(try await repository.pending() == nil)
+
+    wizard.planConfirmed = true
+    #expect(wizard.canApply)
+    if amneziaSNI {
         wizard.requestPlan()
         try await wait(for: .plan)
-        #expect(!wizard.amneziaSNIConfirmed)
-        confirmStandardPlan()
+        fillPlanCredentials()
+        #expect(!wizard.planConfirmed)
         #expect(!wizard.canApply)
-        wizard.amneziaSNIConfirmed = true
+        wizard.planConfirmed = true
         try #require(wizard.goBack())
-        #expect(!wizard.amneziaSNIConfirmed && wizard.plan == nil)
+        #expect(!wizard.planConfirmed && wizard.plan == nil)
         wizard.requestPlan()
         try await wait(for: .plan)
-        confirmStandardPlan()
+        fillPlanCredentials()
         #expect(!wizard.canApply)
-        wizard.amneziaSNIConfirmed = true
+        wizard.planConfirmed = true
     }
     try #require(wizard.canApply)
     wizard.apply()

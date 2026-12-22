@@ -143,7 +143,7 @@ public actor InstallerRepository {
     ///   - acme: Согласие с условиями выдачи сертификата ACME.
     ///   - adminPassword: Пароль для создаваемой учётной записи администратора.
     ///   - smtpPassword: Пароль SMTP-сервера, если настроена отправка почты.
-    ///   - confirmAmneziaSNI: Отдельное согласие на совместное использование порта 443 с Amnezia.
+    ///   - confirmAmneziaSNI: Явное согласие на совместное использование порта 443 с Amnezia в подтверждении плана.
     public func apply(_ ticket: InstallerTicket, credentials: InstallerCredentials, docker: Bool, acme: Bool,
                       adminPassword: String, smtpPassword: String?, confirmAmneziaSNI: Bool = false) async throws -> InstallerStatus {
         guard ticket.plan.expiresAt > Date() else { throw InstallerFailure.expired }
@@ -266,6 +266,8 @@ public func installerErrorMessage(_ code: String) -> String {
         "План устарел или изменился. Получите и проверьте новый план."
     case "STATE_UNAVAILABLE":
         "Сервер не нашёл сохранённое задание. Запуск мог не состояться; повтор разрешён только вручную с тем же номером."
+    case "SERVICE_UNHEALTHY":
+        "Один или несколько сервисов не прошли проверку работоспособности. Проверьте журнал установки и устраните причину ошибки. Данные не удаляются автоматически."
     case "RELEASE_INVALID", "RELEASE_SIGNATURE", "RELEASE_CHECKSUM":
         "Подпись или контрольная сумма установщика не совпала. Запуск заблокирован."
     case "SOURCE_LOOKUP_FAILED", "SOURCE_RATE_LIMIT":

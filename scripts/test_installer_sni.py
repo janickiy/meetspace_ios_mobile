@@ -3,6 +3,8 @@ import contextlib
 import importlib.util
 import json
 from pathlib import Path
+import socket
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
@@ -213,6 +215,35 @@ class SNITests(unittest.TestCase):
         services = json.loads(worker.compose_file.read_bytes())["services"]
         self.assertEqual(services["proxy"]["ports"], ["80:80", "127.0.0.1:19444:443", "8081:8081"])
         self.assertFalse(any("443:443" in service.get("ports", []) for service in services.values()))
+
+    def test_compact_rabbitmq_checks_amqp_without_starting_an_erlang_cli(self):
+        worker = self.worker()
+        worker.plan["resourceProfile"] = "compact-test"
+        values = {key: "fixture" for key in ("APP_ENV", "PUBLIC_FRONTEND_URL", "MINIO_PUBLIC_ENDPOINT",
+                  "MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD", "RABBIT_MQ_USER", "RABBIT_MQ_PASSWORD", "MINIO_BUCKET")}
+        worker.write_compose(values, dict.fromkeys(r.PREBUILT_SERVICES, IMAGE))
+        broker = json.loads(worker.compose_file.read_bytes())["services"]["rabbitmq"]
+        self.assertEqual(broker["mem_limit"], "320m")
+        self.assertEqual(broker["memswap_limit"], "320m")
+        healthcheck = broker["healthcheck"]
+        self.assertEqual(healthcheck["start_period"], "75s")
+        test = healthcheck["test"]
+        self.assertEqual(test[:3], ["CMD", "bash", "-ec"])
+        self.assertEqual(test[-2:], ["127.0.0.1", "5672"])
+        for reply, expected in ((b"\x01", 0), (b"HTTP/1.1 200 OK", 1), (b"", 1)):
+            with self.subTest(reply=reply), socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(1)
+                listener.settimeout(4)
+                command = test[1:3] + [test[3].replace("$$", "$")] + test[4:-1] + [str(listener.getsockname()[1])]
+                with subprocess.Popen(command, stderr=subprocess.PIPE) as probe:
+                    with listener.accept()[0] as peer:
+                        peer.settimeout(4)
+                        with peer.makefile("rb") as stream:
+                            self.assertEqual(stream.read(8), b"AMQP\x00\x00\x09\x01")
+                        if reply:
+                            peer.sendall(reply)
+                    self.assertEqual(probe.wait(timeout=6), expected)
 
     def test_public_admin_denial_is_checked_via_sni_not_vpn(self):
         worker = self.worker()

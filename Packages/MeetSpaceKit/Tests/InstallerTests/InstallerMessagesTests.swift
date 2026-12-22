@@ -11,7 +11,7 @@ import Testing
     #expect(message("running", stale: true) == "Нет свежих данных о состоянии")
     #expect(message("cancel_requested", stale: true) == message("running", stale: true))
     #expect(message("cancelled") == "Остановлено на безопасной границе")
-    #expect(message("needs_recovery") == "Требуется восстановление")
+    #expect(message("needs_recovery") == "Ошибка установки")
     #expect(message("failed", stale: true) == message("needs_recovery"))
     #expect(message("completed", stale: true) == "Установка на сервере завершена")
 }
@@ -38,6 +38,7 @@ import Testing
 }
 
 @Test func installerMessagesUseTheCurrentPlatformAndOnlyEchoValidCodes() {
+    #expect(installerErrorMessage("SERVICE_UNHEALTHY") == "Один или несколько сервисов не прошли проверку работоспособности. Проверьте журнал установки и устраните причину ошибки. Данные не удаляются автоматически.")
     for code in ["PREBUILT_INCOMPATIBLE", "INVALID_REQUEST", "SOURCE_INCOMPATIBLE", "UNPINNED_BASE_IMAGE"] {
         #expect(installerErrorMessage(code).contains("приложение для iOS"))
     }

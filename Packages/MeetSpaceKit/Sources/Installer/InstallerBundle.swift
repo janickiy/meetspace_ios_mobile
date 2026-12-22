@@ -3,7 +3,8 @@ import Security
 
 struct InstallerBundle {
     enum Revision: String {
-        case current = "11ec34f7d998448c09dbc3c711ee931eef9cd62d58fa4487a24837881d3efa10"
+        case current = "6d324f07f01ec260d61e38aba6d9f3d78be3aa6059556829e924977ea5273ac5"
+        case sourcePinsLegacy = "11ec34f7d998448c09dbc3c711ee931eef9cd62d58fa4487a24837881d3efa10"
         case nftLegacy = "5a6eeafd096584987b622396f5046f9027858c86ea4caa65f211e6c9ff04e9bf"
         case sniLegacy = "3e3c96d4405a4ebff2d0c8c57dc1e7eeec0f8fb41a417df49da558e6d6846eaf"
         case nginxLegacy = "316fdb69738220300c3b38a5fc0b0ba091906ebcca1555a04707d86523f9824d"
@@ -27,6 +28,7 @@ struct InstallerBundle {
         self.revision = revision
         let directory: String? = switch revision {
         case .current: nil
+        case .sourcePinsLegacy: "legacy-0.6.26"
         case .nftLegacy: "legacy-0.6.25"
         case .sniLegacy: "legacy-0.6.24"
         case .nginxLegacy: "legacy-0.6.23"
@@ -111,7 +113,7 @@ struct InstallerBundle {
                       options.admin.httpsPort != port else { throw InstallerFailure.response }
                 nginxProxyPort = port
             case "amnezia-sni":
-                let supportsNftables = revision == .current || revision == .nftLegacy
+                let supportsNftables = revision == .current || revision == .sourcePinsLegacy || revision == .nftLegacy
                 var fields: Set<String> = ["mode", "loopbackPort", "frontendPort", "containerID"]
                 if let flag = settings["installNftables"] {
                     guard supportsNftables, let number = flag as? NSNumber,

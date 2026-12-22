@@ -155,7 +155,7 @@ public struct InstallerStatus: Sendable, Equatable {
     public func message(stale: Bool) -> String {
         switch state {
         case "completed": "Установка на сервере завершена"
-        case "needs_recovery", "failed": "Требуется восстановление"
+        case "needs_recovery", "failed": "Ошибка установки"
         case "cancelled": "Остановлено на безопасной границе"
         case "cancel_requested" where !stale: "Остановка запрошена"
         case "running" where !stale: "Установка выполняется"

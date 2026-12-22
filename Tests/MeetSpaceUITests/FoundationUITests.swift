@@ -36,7 +36,7 @@ import UIKit
         verifyInstaller(amneziaSNI: false)
     }
 
-    func testInstallerAmneziaRequiresSeparateConsent() {
+    func testInstallerAmneziaUsesOnePlanConsent() {
         verifyInstaller(amneziaSNI: true)
     }
 
@@ -210,13 +210,21 @@ import UIKit
             fill("installer.adminRepeat", "12345678", secure: true)
         }
         if app.switches["installer.confirmDocker"].exists { toggle("installer.confirmDocker") }
-        toggle("installer.confirmACME"); toggle("installer.confirmPlan")
+        let planConsent = app.switches["installer.confirmPlan"]
+        show(planConsent)
+        XCTAssertTrue(planConsent.label.contains("принимаю условия Let's Encrypt"))
+        XCTAssertFalse(app.switches["installer.confirmACME"].exists)
+        XCTAssertFalse(app.switches["installer.confirmAmneziaSNI"].exists)
+        XCTAssertFalse(app.buttons["installer.apply"].isEnabled)
         if amneziaSNI {
-            XCTAssertFalse(app.buttons["installer.apply"].isEnabled)
-            toggle("installer.confirmAmneziaSNI")
+            let changes = app.staticTexts["installer.sniChanges"]
+            XCTAssertTrue(changes.label.contains("службы SNI"))
+            XCTAssertTrue(changes.label.contains("правил nftables"))
+            XCTAssertEqual(changes.label.contains("установку пакета nftables"), missingNft)
         } else {
-            XCTAssertFalse(app.switches["installer.confirmAmneziaSNI"].exists)
+            XCTAssertFalse(app.staticTexts["installer.sniChanges"].exists)
         }
+        toggle("installer.confirmPlan")
         XCTAssertTrue(app.buttons["installer.apply"].isEnabled)
         capture(app, name: "beta-installer-plan")
         tap("installer.apply")

@@ -2,9 +2,9 @@
   "androidCommit": "87f5f520053a89570cc702b14faf697e2fca92b4",
   "source": "https://github.com/janickiy/meet-space-android",
   "sha256": {
-    "runner.py": "11ec34f7d998448c09dbc3c711ee931eef9cd62d58fa4487a24837881d3efa10",
-    "release.json": "72702cd3f576ac271c2153dade555c14652ce2557f282214c1a75ec1d68d9a55",
-    "release.sig": "189459f2a23acaf7c068ae5215c5a6fe275910b4a6d38fe9b24466d9a8e84c61",
+    "runner.py": "6d324f07f01ec260d61e38aba6d9f3d78be3aa6059556829e924977ea5273ac5",
+    "release.json": "62481fe6680924f283c8e6e652dd8afd2e4c3b45897d206e4ec142b7634d8823",
+    "release.sig": "fe3c8953d7cfa8c01aebf24f07f35d9afbb35616909217cf10626ac1726bbe88",
     "trust-root.pem": "9f16201125cd17dc9fb90a7579e78589c76ecbfdb1ee80df3428ee34d6b90dfc",
     "docker.asc": "1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570",
     "preflight.sh": "f6b645a57129c3d07981c3fb9d16ae1ca4c706db7b5bf1e87c57b0997e3c879d"
@@ -14,7 +14,7 @@
     "release.sig": "ef7cc137f55cd19b491463a40326efbace4a0debbfc6bfcc1fe6522494dd65d7",
     "runner.py": "144333d90e2dff3de2ab16d9d69a4de2a5895a925edf9d2043ce35a60139143b"
   },
-  "iosChanges": "SNI routing for Amnezia, optional nftables provisioning and source image pins for Go 1.26.12 and Nginx 1.30.8",
+  "iosChanges": "SNI routing for Amnezia, optional nftables provisioning and source image pins for Go 1.26.12 and Nginx 1.30.8, and an AMQP readiness probe and higher RabbitMQ memory cap for compact installations",
   "legacy-0.6.23": {
     "release.json": "f8808ce44b7f152e214eae50a890738b89a06201047b21dafaa7537be8f5665b",
     "release.sig": "fec08c73db11a5d840d6b1a5f4bfcc8b38c42c9facefda49808119a59b4f63c5",
@@ -30,5 +30,10 @@
     "release.sig": "2857cc32088c9ee1776b3a0fecf7ea9948e9e0182db29a7c0f25835a1c2009c6",
     "runner.py": "5a6eeafd096584987b622396f5046f9027858c86ea4caa65f211e6c9ff04e9bf"
   },
-  "backendDockerfilesCommit": "f695f8b8d61e0e4679b3a5315a1bf797ff6931e2"
+  "backendDockerfilesCommit": "f695f8b8d61e0e4679b3a5315a1bf797ff6931e2",
+  "legacy-0.6.26": {
+    "release.json": "72702cd3f576ac271c2153dade555c14652ce2557f282214c1a75ec1d68d9a55",
+    "release.sig": "189459f2a23acaf7c068ae5215c5a6fe275910b4a6d38fe9b24466d9a8e84c61",
+    "runner.py": "11ec34f7d998448c09dbc3c711ee931eef9cd62d58fa4487a24837881d3efa10"
+  }
 }

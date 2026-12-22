@@ -254,23 +254,22 @@ struct InstallerView: View {
                     if plan.options.smtp != nil { secret("Пароль SMTP", $model.smtpPassword, "installer.smtpPassword") }
                 }
                 sectionCard {
-                    sectionTitle("Подтверждения")
+                    sectionTitle("Подтверждение плана")
                     if plan.requiresDocker { consent("Разрешаю установку Docker, Compose и Buildx", $model.dockerConfirmed, id: "installer.confirmDocker") }
-                    consent("Принимаю условия Let's Encrypt", $model.acmeConfirmed, id: "installer.confirmACME")
-                    Link("Условия Let's Encrypt", destination: URL(string: "https://letsencrypt.org/repository/")!)
                     if plan.amneziaSNIPort != nil {
-                        let title = plan.requiresNftables
-                            ? "Разрешаю установить пакет nftables без запуска его службы, добавить службу SNI и применить правила после проверки. При переключении возможен краткий перерыв в работе VPN."
-                            : "Разрешаю добавить службу SNI и правила nftables на VPS. При переключении возможен краткий перерыв в работе VPN."
-                        consent(title, $model.amneziaSNIConfirmed, id: "installer.confirmAmneziaSNI")
+                        note(plan.requiresNftables
+                            ? "План включает установку пакета nftables без запуска его службы, добавление службы SNI и применение правил nftables после проверки. При переключении возможен краткий перерыв в работе VPN."
+                            : "План включает добавление службы SNI и правил nftables на VPS. При переключении возможен краткий перерыв в работе VPN.")
+                            .accessibilityIdentifier("installer.sniChanges")
                     }
-                    consent("Я проверил план и разрешаю изменения на VPS", $model.planConfirmed, id: "installer.confirmPlan")
+                    Link("Условия Let's Encrypt", destination: URL(string: "https://letsencrypt.org/repository/")!)
+                    consent("Я проверил план, принимаю условия Let's Encrypt и разрешаю перечисленные изменения на VPS", $model.planConfirmed, id: "installer.confirmPlan")
                 }
                 action("Установить MeetSpace", id: "installer.apply") { model.apply() }.disabled(!model.canApply)
                 Button("Получить новый план") { model.requestPlan() }
             }
         case .progress:
-            heading("УСТАНОВКА MEETSPACE", model.stale ? "Проверим состояние." : "Ваше пространство создаётся.", "Закрытие приложения не останавливает задание на сервере.")
+            heading("УСТАНОВКА MEETSPACE", model.stale ? "Проверим состояние." : "Устанавливаем MeetSpace", progressSubtitle)
             if let ticket = model.ticket { Text("Задание: \(ticket.jobID)").font(.system(.caption, design: .monospaced)).textSelection(.enabled) }
             sectionCard {
                 sectionTitle(model.stale ? "Последнее известное состояние" : "Этапы установки")
@@ -329,6 +328,20 @@ struct InstallerView: View {
                 let url = model.serverURL
                 Task { await model.forgetCompleted(); app.installerPresented = false; app.show(.connect); app.checkServer(url) }
             }
+        }
+    }
+
+    private var progressSubtitle: String {
+        if model.stale { return "Подключитесь снова, чтобы проверить состояние задания." }
+        switch model.status?.state {
+        case "needs_recovery", "failed":
+            return "Возникла ошибка. Вы можете продолжить установку после устранения проблемы."
+        case "cancel_requested":
+            return "Сервер обрабатывает запрос на остановку."
+        case "cancelled":
+            return "Установка остановлена. Вы можете продолжить её позже."
+        default:
+            return "Установка идёт на сервере. Вы можете закрыть приложение и вернуться позже."
         }
     }
 

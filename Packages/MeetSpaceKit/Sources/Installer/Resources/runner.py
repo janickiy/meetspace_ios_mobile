@@ -32,7 +32,6 @@ import urllib.request
 import uuid
 
 VERSION = "1.0.0"
-# Recipe refresh for the backend's Go 1.26.12 and Nginx 1.30.8 images.
 # The client selects a signed recovery recipe by the runner's SHA-256.
 ROOT = pathlib.Path("/opt/meetspace")
 PROJECT = "meetspace"
@@ -49,6 +48,13 @@ SNI_UNIT = pathlib.Path("/etc/systemd/system/meetspace-sni.service")
 SOURCE_POLICY = "github-default-branch-v1"
 PREBUILT_POLICY = "github-prebuilt-v1"
 PREBUILT_SERVICES = (*APP_SERVICES, "postgres", "redis", "rabbitmq", "coturn", "prometheus")
+# Check that the local IPv4 listener answers an AMQP 0-9-1 handshake. Starting
+# an Erlang CLI VM for each probe exhausts the compact broker's memory cgroup.
+RABBITMQ_HEALTH_PROBE = r"""exec 3<>/dev/tcp/$1/$2
+printf 'AMQP\x00\x00\x09\x01' >&3
+LC_ALL=C IFS= read -r -n 1 -t 3 -u 3 frame
+[[ "$frame" == $'\x01' ]]
+"""
 MAX_IMAGE_ARCHIVE = 2 * 1024 ** 3
 ASSET_ATTEMPTS = 3
 UBUNTU_SUITES = {"22.04": "jammy", "24.04": "noble"}
@@ -2412,7 +2418,9 @@ server {{
             "healthcheck": {"test": ["CMD-SHELL", 'REDISCLI_AUTH="$${REDIS_PASSWORD}" redis-cli ping | grep -q PONG'], "interval": "5s", "timeout": "3s", "retries": 24}, "labels": common["labels"]}
         services["rabbitmq"] = {"image": images["rabbitmq"], "restart": "unless-stopped", "networks": private, "volumes": ["rabbitmq:/var/lib/rabbitmq"], "mem_limit": "512m",
             "environment": {"RABBITMQ_DEFAULT_USER": values["RABBIT_MQ_USER"], "RABBITMQ_DEFAULT_PASS": values["RABBIT_MQ_PASSWORD"], "RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS": "+S 2:2"},
-            "healthcheck": {"test": ["CMD", "rabbitmq-diagnostics", "-q", "ping"], "interval": "5s", "timeout": "4s", "retries": 30}, "labels": common["labels"]}
+            "healthcheck": {"test": ["CMD", "bash", "-ec", RABBITMQ_HEALTH_PROBE.replace("$", "$$"), "amqp-health", "127.0.0.1", "5672"],
+                            "interval": "10s", "timeout": "6s", "retries": 12, "start_period": "75s"},
+            "labels": common["labels"], "logging": common["logging"]}
         services["minio"] = dict(common, image=images["minio"], read_only=True, tmpfs=["/tmp:size=32m,mode=1777"], volumes=["objects:/data"], mem_limit="512m",
             environment={"AWS_ACCESS_KEY_ID": values["MINIO_ROOT_USER"], "AWS_SECRET_ACCESS_KEY": values["MINIO_ROOT_PASSWORD"], "S3_BUCKET": values["MINIO_BUCKET"], "S3_MAX_VOLUMES": "16"},
             healthcheck={"test": ["CMD-SHELL", 'wget -q -S -O /dev/null http://127.0.0.1:9000/ 2>&1 | grep -q "403 Forbidden"'], "interval": "5s", "timeout": "3s", "retries": 24, "start_period": "30s"})
@@ -2424,10 +2432,10 @@ server {{
             "ports": ["3478:3478/udp", "3478:3478/tcp", "5349:5349/tcp", "49160-49259:49160-49259/udp"], "labels": common["labels"], "logging": common["logging"]}
         services["migrate"] = dict(common, image=images["api"] , profiles=["migration"], restart="no", read_only=True, entrypoint=["/app/recorder-migrate", "migrate"])
         if self.compact:
-            # 2032 MiB total for long-running services leaves at least 1040 MiB
+            # 2128 MiB total for long-running services leaves at least 944 MiB
             # for the host at this profile's minimum 3 GiB of usable RAM.
             memory = {"api": 160, "media-worker": 256, "record-worker": 512, "product-worker": 256,
-                      "frontend": 48, "proxy": 48, "postgres": 160, "redis": 64, "rabbitmq": 224, "minio": 224, "coturn": 80, "migrate": 160}
+                      "frontend": 48, "proxy": 48, "postgres": 160, "redis": 64, "rabbitmq": 320, "minio": 224, "coturn": 80, "migrate": 160}
             heaps = {"api": 96, "media-worker": 160, "record-worker": 80, "product-worker": 128, "minio": 128, "migrate": 96}
             for name, budget in memory.items():
                 services[name].update(mem_limit=str(budget) + "m", memswap_limit=str(budget) + "m", cpus=1.25 if name == "record-worker" else 1 if name == "media-worker" else 0.5)

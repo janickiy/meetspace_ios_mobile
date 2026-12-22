@@ -22,8 +22,6 @@ import MeetSpaceInstaller
     public var trustConfirmed = false
     public var planConfirmed = false
     public var dockerConfirmed = false
-    public var acmeConfirmed = false
-    public var amneziaSNIConfirmed = false
     public private(set) var key: InstallerHostKey?
     public private(set) var keyChanged = false
     public private(set) var facts: [String:String] = [:]
@@ -200,21 +198,21 @@ import MeetSpaceInstaller
     }
     public var canApply: Bool {
         guard step == .plan, let plan, ticket == nil, !busy else { return false }
-        return planConfirmed && acmeConfirmed && (!plan.requiresDocker || dockerConfirmed)
-            && (plan.amneziaSNIPort == nil || amneziaSNIConfirmed)
+        return planConfirmed && (!plan.requiresDocker || dockerConfirmed)
             && InstallerOptions.validAdminPassword(adminPassword) && adminPassword == adminRepeat
             && (plan.options.smtp == nil || !smtpPassword.isEmpty)
     }
     /// Запускает подтверждённый план и сохраняет данные задания для последующего восстановления.
     public func apply() {
         guard canApply, let plan, let key else { return }
+        let reviewedPlan = planConfirmed
         run { [self] in
             let saved = try InstallerTicket(endpoint: endpoint(), key: key, plan: plan)
             try await repository.remember(saved); ticket = saved; step = .progress; stale = true
             let admin = adminPassword, mail = smtpPassword; adminPassword = ""; adminRepeat = ""; smtpPassword = ""
-            status = try await repository.apply(saved, credentials: access(), docker: dockerConfirmed, acme: acmeConfirmed,
+            status = try await repository.apply(saved, credentials: access(), docker: dockerConfirmed, acme: reviewedPlan,
                                                 adminPassword: admin, smtpPassword: mail,
-                                                confirmAmneziaSNI: plan.amneziaSNIPort != nil && amneziaSNIConfirmed)
+                                                confirmAmneziaSNI: plan.amneziaSNIPort != nil && reviewedPlan)
             try Task.checkCancellation(); stale = false; step = status?.state == "completed" ? .complete : .progress
         }
     }
@@ -281,8 +279,7 @@ import MeetSpaceInstaller
     /// Согласия действуют только для одного просмотренного плана.
     private func resetPlanReview() {
         adminPassword = ""; adminRepeat = ""; smtpPassword = ""
-        planConfirmed = false; dockerConfirmed = false; acmeConfirmed = false
-        amneziaSNIConfirmed = false
+        planConfirmed = false; dockerConfirmed = false
     }
     /// Удаляет введённые пароли, приватный ключ и временные данные SSH из модели.
     private func clearSecrets() {
