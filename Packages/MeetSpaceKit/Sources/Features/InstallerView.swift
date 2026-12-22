@@ -310,7 +310,7 @@ struct InstallerView: View {
         case .complete:
             Image(systemName: "checkmark").font(.system(size: 32, weight: .medium)).foregroundStyle(MSTheme.success)
                 .frame(width: 72, height: 72).background(MSTheme.success.opacity(0.12), in: Circle()).accessibilityHidden(true)
-            heading("ГОТОВО К ОБЩЕНИЮ", "Пространство готово.", "Установка на сервере завершена.")
+            heading("ГОТОВО К ОБЩЕНИЮ", "MeetSpace готов к работе", "Установка на сервере завершена.")
             sectionCard {
                 fieldTitle("Адрес вашего пространства")
                 Text(model.serverURL).font(MSTheme.font(20, weight: .semibold)).textSelection(.enabled)
